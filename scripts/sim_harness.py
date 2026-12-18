@@ -25,7 +25,8 @@ for pkg in ('vla_simulation', 'vla_brain', 'vla_perception'):
         sys.path.insert(0, pkg_dir)
 
 from vla_brain.planner_node import CONTROL_DT, PlannerNode  # noqa: E402
-from vla_perception.perception_node import COLOR_RANGES, mask_centroid  # noqa: E402
+from vla_perception.perception_node import (  # noqa: E402
+    COLOR_RANGES, detect_objects, mask_centroid)
 from vla_simulation.scene import (  # noqa: E402
     DEFAULT_LAYOUT,
     object_bottom_z,
@@ -65,9 +66,13 @@ STACK_STEPS = (
 )
 
 
-def detect(bgr: np.ndarray, depth_m: np.ndarray) -> dict[str, list[int]]:
-    """Detect objects from BGR image and metric depth (adapter for 2D/3D)."""
-    del depth_m
+PERCEPTION_MODE = '3d'  # '3d': perception_node.detect_objects; '2d': old pixel centroids
+
+
+def detect(bgr: np.ndarray, depth_m: np.ndarray) -> dict:
+    """Detect objects the way perception_node does ('3d') or as before issue #3 ('2d')."""
+    if PERCEPTION_MODE == '3d':
+        return detect_objects(bgr, depth_m)
     detections = {}
     for label, (lower, upper) in COLOR_RANGES.items():
         mask = cv2.inRange(bgr, np.array(lower), np.array(upper))
@@ -497,11 +502,20 @@ def main(argv: list[str] | None = None) -> int:
         help='Scene layout mode.',
     )
     parser.add_argument(
+        '--perception',
+        choices=('3d', '2d'),
+        default='3d',
+        help="'3d': current perception (top-surface 3D positions); "
+             "'2d': pixel centroids as before issue #3, to reproduce the baseline.",
+    )
+    parser.add_argument(
         '--out',
         default=None,
         help='Optional JSON path to write detailed results.',
     )
     args = parser.parse_args(argv)
+    global PERCEPTION_MODE
+    PERCEPTION_MODE = args.perception
 
     seeds = parse_seeds(args.seeds)
     scenarios = ('single', 'stack') if args.scenario == 'all' else (args.scenario,)
