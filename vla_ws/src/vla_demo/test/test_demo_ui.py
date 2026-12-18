@@ -137,3 +137,12 @@ def test_render_annotated_jpeg_placeholder_and_live():
     state.set_image(np.full((480, 640, 3), 64, dtype=np.uint8))
     jpg_live = state.render_annotated_jpeg()
     assert jpg_live.startswith(b'\xff\xd8')
+
+
+def test_free_label_y_avoids_existing_labels():
+    from vla_demo.demo_ui_node import _boxes_overlap, _free_label_y
+    placed = [(98, 86, 204, 102)]
+    y = _free_label_y(placed, 100, 100, 100, 10, 480)
+    box = (98, y - 14, 204, y + 2)
+    assert not _boxes_overlap(box, placed[0])
+    assert _free_label_y([], 100, 100, 100, 10, 480) == 100

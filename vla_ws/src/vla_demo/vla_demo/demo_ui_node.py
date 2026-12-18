@@ -50,6 +50,23 @@ def _color_rgb_to_bgr(rgb) -> tuple[int, int, int]:
     return (b, g, r)
 
 
+def _boxes_overlap(a, b) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _free_label_y(placed, tx, ty, tw, th, height) -> int:
+    """Move a label up (then down) until it does not cover an already drawn label."""
+    step = th + 7
+    for direction in (-1, 1):
+        y = ty
+        while th + 6 <= y <= height - 4:
+            box = (tx - 2, y - th - 4, tx + tw + 4, y + 2)
+            if not any(_boxes_overlap(box, other) for other in placed):
+                return y
+            y += direction * step
+    return ty
+
+
 def draw_detection_overlays(
     bgr: np.ndarray,
     detections: dict,
@@ -59,6 +76,7 @@ def draw_detection_overlays(
     """Return a copy of the BGR frame with detection markers and status banner."""
     canvas = bgr.copy()
     objects = objects or {}
+    placed_labels: list[tuple[int, int, int, int]] = []
 
     for label, det in (detections or {}).items():
         pixel = det.get('pixel')
@@ -78,7 +96,10 @@ def draw_detection_overlays(
         (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
         tx = max(2, min(canvas.shape[1] - tw - 6, u - tw // 2))
         ty = max(th + 6, v - half - 6)
+        ty = _free_label_y(placed_labels, tx, ty, tw, th, canvas.shape[0])
+        placed_labels.append((tx - 2, ty - th - 4, tx + tw + 4, ty + 2))
         cv2.rectangle(canvas, (tx - 2, ty - th - 4), (tx + tw + 4, ty + 2), (20, 20, 20), -1)
+        cv2.rectangle(canvas, (tx - 2, ty - th - 4), (tx + 1, ty + 2), color, -1)
         cv2.putText(canvas, text, (tx, ty - 1), cv2.FONT_HERSHEY_SIMPLEX,
                     0.45, (255, 255, 255), 1, cv2.LINE_AA)
 
