@@ -16,3 +16,9 @@ log/
 .vscode/
 
 
+
+# Model weights (downloaded by ultralytics at runtime)
+*.pt
+
+# PyBullet GUI auto-generated settings
+0_VRDemoSettings.txt

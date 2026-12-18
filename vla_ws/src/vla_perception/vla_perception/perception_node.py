@@ -1,135 +1,96 @@
-import sys
-import os
+"""Perception node: YOLOv8 + colour-threshold detections from the sim camera."""
 
-# FORCE PATH: Add virtual environment site-packages
-venv_path = "/home/omrode/Om/Projects/VLA/venv/lib/python3.12/site-packages"
-if venv_path not in sys.path:
-    sys.path.append(venv_path)
+import json
 
+import cv2
+from cv_bridge import CvBridge
+import numpy as np
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
-from cv_bridge import CvBridge
-import cv2
-import numpy as np
-from ultralytics import YOLO
-import json
 from std_msgs.msg import String
+from ultralytics import YOLO
+
+# COCO classes we report, mapped to our labels.
+YOLO_CLASSES = {
+    'cup': 'cup',
+    'bottle': 'bottle',
+    'bowl': 'bowl',
+    'wine glass': 'wine_glass',
+}
+YOLO_CONF_THRESHOLD = 0.35
+
+# BGR colour ranges for the simulated primitives: label -> (lower, upper).
+COLOR_RANGES = {
+    'red_cube': ([0, 0, 100], [50, 50, 255]),
+    'green_cube': ([0, 100, 0], [50, 255, 50]),
+    'yellow_cylinder': ([0, 100, 100], [50, 255, 255]),
+    'blue_platform': ([100, 0, 0], [255, 50, 50]),
+}
+
+
+def mask_centroid(mask):
+    m = cv2.moments(mask)
+    if m['m00'] > 0:
+        return int(m['m10'] / m['m00']), int(m['m01'] / m['m00'])
+    return None
+
 
 class PerceptionNode(Node):
+
     def __init__(self):
         super().__init__('perception_node')
         self.get_logger().info('Initializing Perception Node...')
-        
+
+        self.declare_parameter('yolo_model', 'yolov8n.pt')
+        model_path = self.get_parameter('yolo_model').get_parameter_value().string_value
+
         self.bridge = CvBridge()
-        # Load YOLO model (will download on first run)
-        self.model = YOLO('yolov8n.pt') 
-        
+        self.model = YOLO(model_path)  # downloads the weights on first run
+
         self.subscription = self.create_subscription(
-            Image,
-            '/camera/image_raw',
-            self.image_callback,
-            10)
-        
+            Image, '/camera/image_raw', self.image_callback, 10)
         self.detection_pub = self.create_publisher(String, '/perception/detections', 10)
         self.get_logger().info('Perception Node Ready.')
 
     def image_callback(self, msg):
         try:
             cv_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
-        except Exception as e:
+        except Exception as e:  # cv_bridge raises CvBridgeError and others
             self.get_logger().error(f'CV Bridge Error: {e}')
             return
 
-        # Run YOLO; use COCO classes and map to known labels
-        results = self.model(cv_image, verbose=False)
-        
         detections = {}
+        h, w = cv_image.shape[:2]
 
-        # Allowed COCO classes mapped to our labels
-        allowed = {
-            "cup": "cup",
-            "bottle": "bottle",
-            "bowl": "bowl",
-            "wine glass": "wine_glass",
-        }
-        conf_thresh = 0.35
-
-        # First pass: YOLO boxes with class labels
-        for r in results:
-            boxes = r.boxes
-            for box in boxes:
-                cls_id = int(box.cls[0].item())
-                cls_name = self.model.names.get(cls_id, "")
-                if cls_name not in allowed:
+        # YOLO boxes for the COCO classes we care about.
+        for result in self.model(cv_image, verbose=False):
+            for box in result.boxes:
+                cls_name = self.model.names.get(int(box.cls[0].item()), '')
+                if cls_name not in YOLO_CLASSES:
                     continue
-                conf = float(box.conf[0].item())
-                if conf < conf_thresh:
+                if float(box.conf[0].item()) < YOLO_CONF_THRESHOLD:
                     continue
-                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
-                x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])
-                # clamp
-                x1 = max(0, min(x1, cv_image.shape[1] - 1))
-                x2 = max(0, min(x2, cv_image.shape[1] - 1))
-                y1 = max(0, min(y1, cv_image.shape[0] - 1))
-                y2 = max(0, min(y2, cv_image.shape[0] - 1))
+                x1, y1, x2, y2 = (int(v) for v in box.xyxy[0].cpu().numpy())
+                x1, x2 = max(0, min(x1, w - 1)), max(0, min(x2, w - 1))
+                y1, y2 = max(0, min(y1, h - 1)), max(0, min(y2, h - 1))
                 if x2 <= x1 or y2 <= y1:
                     continue
-                label = allowed[cls_name]
-                if label and label not in detections:
-                    cx = int((x1 + x2) / 2)
-                    cy = int((y1 + y2) / 2)
-                    detections[label] = (cx, cy)
+                label = YOLO_CLASSES[cls_name]
+                if label not in detections:
+                    detections[label] = ((x1 + x2) // 2, (y1 + y2) // 2)
 
-        # Fallback: Color Analysis on full image for any missing labels
-        # Red
-        lower_red = np.array([0, 0, 100])
-        upper_red = np.array([50, 50, 255])
-        mask_red = cv2.inRange(cv_image, lower_red, upper_red)
-        
-        # Green
-        lower_green = np.array([0, 100, 0])
-        upper_green = np.array([50, 255, 50])
-        mask_green = cv2.inRange(cv_image, lower_green, upper_green)
+        # Colour thresholds for the primitives YOLO does not know.
+        for label, (lower, upper) in COLOR_RANGES.items():
+            if label in detections:
+                continue
+            centroid = mask_centroid(cv2.inRange(cv_image, np.array(lower), np.array(upper)))
+            if centroid:
+                detections[label] = centroid
 
-        # Yellow (Red + Green)
-        lower_yellow = np.array([0, 100, 100])
-        upper_yellow = np.array([50, 255, 255])
-        mask_yellow = cv2.inRange(cv_image, lower_yellow, upper_yellow)
-        
-        # Blue
-        lower_blue = np.array([100, 0, 0])
-        upper_blue = np.array([255, 50, 50])
-        mask_blue = cv2.inRange(cv_image, lower_blue, upper_blue)
-        
-        # Find centroids of color blobs
-        def get_centroid(mask):
-            M = cv2.moments(mask)
-            if M["m00"] > 0:
-                cX = int(M["m10"] / M["m00"])
-                cY = int(M["m01"] / M["m00"])
-                return cX, cY
-            return None
-            
-        red_center = get_centroid(mask_red)
-        green_center = get_centroid(mask_green)
-        yellow_center = get_centroid(mask_yellow)
-        blue_center = get_centroid(mask_blue)
-        
-        if red_center and 'red_cube' not in detections:
-            detections['red_cube'] = red_center
-        if green_center and 'green_cube' not in detections:
-            detections['green_cube'] = green_center
-        if yellow_center and 'yellow_cylinder' not in detections:
-            detections['yellow_cylinder'] = yellow_center
-        if blue_center and 'blue_platform' not in detections:
-            detections['blue_platform'] = blue_center
-            
-        # Publish JSON
         if detections:
-            msg_str = json.dumps(detections)
-            self.detection_pub.publish(String(data=msg_str))
-            # self.get_logger().info(f'Published: {msg_str}')
+            self.detection_pub.publish(String(data=json.dumps(detections)))
+
 
 def main(args=None):
     rclpy.init(args=args)
@@ -140,8 +101,9 @@ def main(args=None):
         pass
     finally:
         node.destroy_node()
-        rclpy.shutdown()
+        if rclpy.ok():
+            rclpy.shutdown()
+
 
 if __name__ == '__main__':
     main()
-

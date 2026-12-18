@@ -1,7 +1,14 @@
 SimVLA Pilot
-==============================
+============
 
-Vision-Language-Action sandbox that connects a PyBullet Franka Panda scene, YOLOv8 perception, a mock LLM parser, and a planner-driven controller via ROS 2.
+Vision-language-action sandbox in ROS 2. A PyBullet Franka Panda tabletop scene, YOLOv8 perception, a
+local vision-language model (VLM) planner and a state-machine controller work together: type a request
+such as "put the red cube on the platform, then stack the green one on it" and the robot plans and
+executes it step by step.
+
+Current limits: the only skill is pick-and-place; perception uses colour thresholds for the primitives
+(YOLO only finds COCO objects such as the cup); stacking small objects is not reliable yet. It is a
+modular pipeline, not an end-to-end learned VLA policy.
 
 Demo
 ----
@@ -9,16 +16,89 @@ Demo
 
 Components
 ----------
-- Simulation: `vla_simulation` spins up PyBullet, camera publishing, and joint control endpoints.
-- Perception: `vla_perception` runs YOLOv8 plus color fallback to publish detections.
-- Brain: `vla_brain` provides a mock LLM task parser and a planner that turns tasks into joint commands.
-- Launch: `ros2 launch vla_simulation vla_system.launch.py use_gui:=True` starts the whole stack.
+- Simulation: `vla_simulation` runs PyBullet. It publishes the RGB-D camera and joint states, accepts joint
+  commands, and has the full-system launch file.
+  It owns simulated time (`/clock`); the other nodes run with `use_sim_time`.
+- Perception: `vla_perception` runs YOLOv8 plus BGR colour thresholds and publishes detections.
+- Brain: `vla_brain` has
+  - `vlm_planner_node` (default): sends the request, the visible objects and the camera image to a
+    local VLM through Ollama, gets a JSON plan restricted to visible objects, checks it, and runs the
+    steps one at a time. Replies and progress go to `/planner/response`.
+  - `llm_node`: the old keyword parser (`planner:=keyword`), also used as a fallback when Ollama is down.
+  - `planner_node`: pick-and-place state machine with IK; publishes `/task_status`.
 
 Getting Started
 ---------------
-1. `python3 -m venv venv && source venv/bin/activate`
-2. `pip install -r requirements.txt` (ROS 2 provides `rclpy`)
-3. `cd vla_ws && colcon build && source install/setup.bash`
-4. `ros2 launch vla_simulation vla_system.launch.py use_gui:=True`
+Requires Ubuntu 24.04, ROS 2 Jazzy and Python 3.12 (the system Python).
 
+The setup follows the ROS 2 guide "Using Python Packages with ROS 2": pip packages go into a venv that can
+also see the ROS system packages. Build with the venv's Python so the node executables use the venv.
 
+```bash
+# From the repository root
+source /opt/ros/jazzy/setup.bash
+python3 -m venv --system-site-packages venv
+touch venv/COLCON_IGNORE
+source venv/bin/activate
+pip install -r requirements.txt
+
+cd vla_ws
+python -m colcon build
+source install/setup.bash
+```
+
+Use `python -m colcon build`, not plain `colcon build`. Plain `colcon` writes `/usr/bin/python3` into the
+node executables, and they cannot import the pip packages (pybullet, ultralytics).
+
+In each new terminal: `source /opt/ros/jazzy/setup.bash`, `source venv/bin/activate`, then
+`source vla_ws/install/setup.bash`.
+
+Launch
+------
+```bash
+ros2 launch vla_simulation vla_system.launch.py              # with the PyBullet GUI
+ros2 launch vla_simulation vla_system.launch.py use_gui:=False  # headless
+ros2 launch vla_simulation vla_system.launch.py planner:=keyword  # without the VLM
+```
+
+The VLM planner needs [Ollama](https://ollama.com) running with the model pulled:
+`ollama pull qwen2.5vl:3b` (about 3 GB; pick another with `model:=<name>`). Install Ollama with its
+official installer rather than the snap: the snap cannot see the NVIDIA CUDA libraries and silently
+runs the model on CPU (planning then takes about 30 s instead of a few seconds; check with `ollama ps`).
+
+Running a task
+--------------
+In a second terminal (with the environment sourced), send a command:
+
+```bash
+ros2 topic pub --once /user_command std_msgs/msg/String \
+  "{data: 'pick the red cube and place it on the blue platform'}"
+```
+
+With the VLM planner, any phrasing works as long as it maps to pick-and-place steps on objects the
+camera sees (`red_cube`, `green_cube`, `yellow_cylinder`, `cup`, target `blue_platform`). Requests
+that need another skill, name an unseen object, or are ambiguous ("the cube") are answered with a
+reply instead of a plan.
+
+Watch the planner's replies and the step-level progress:
+
+```bash
+ros2 topic echo /planner/response   # {"status": "accepted" | "executing" | "done" | "rejected" | ..., "message": ...}
+ros2 topic echo /task_status        # state of the current pick-and-place step
+```
+
+Each message is JSON, for example `{"state": "MOVING_TO_PICK", "task": "..."}`. The states are
+`LOCATING` -> `MOVING_TO_PICK` -> `DESCENDING_PICK` -> `GRASPING` -> `LIFTING` -> `MOVING_TO_PLACE` ->
+`DESCENDING_PLACE` -> `RELEASING` -> `RETREATING` -> `HOME` -> `VERIFYING`. The final message has `"result": "success"`
+or `"result": "failure"`.
+
+Utilities
+---------
+- `scripts/check_joints.py` lists the Panda joint indices in PyBullet.
+- `scripts/eval_planner.py` scores the VLM planner on a fixed set of requests (needs Ollama):
+  `python3 scripts/eval_planner.py -v`.
+
+Tests
+-----
+Run each package's tests (unit tests plus the ament linters) from its directory:
+`cd vla_ws/src/vla_brain && python -m pytest test`, or all of them with `colcon test`.
