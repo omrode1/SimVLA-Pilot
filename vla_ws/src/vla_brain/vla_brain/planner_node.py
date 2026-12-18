@@ -40,7 +40,21 @@ VERIFY_PX_THRESHOLD = 100.0  # only for the 2D fallback when no 3D positions are
 VERIFY_XY_MARGIN = 0.005     # m, inset from the target's half extent
 VERIFY_MIN_XY_TOL = 0.01     # m, floor of the per-axis xy tolerance
 VERIFY_Z_TOL = 0.015         # m, allowed error of the object's top height
+VERIFY_EXTENT_RATIO = 1.35   # max ratio change in sorted extents or aspect ratio
 EMA_ALPHA = 0.2
+
+# Panda gripper AABB half-extents in gripper frame (m):
+# fingers stay inside (0.015, 0.070) below +0.033 m; hand housing spans (0.036, 0.108) above.
+FINGER_HALF_X = 0.015
+FINGER_HALF_Y = 0.070
+GRIPPER_HALF_X = 0.036
+GRIPPER_HALF_Y = 0.108
+HAND_MIN_Z_REL = 0.033
+GRIPPER_CLEARANCE_MARGIN = 0.003  # m, min xy clearance from neighbouring objects
+NEIGHBOUR_DEFAULT_RADIUS = 0.035  # m, fallback radius when extent is unavailable
+NEIGHBOUR_RADIUS_PAD = 0.005      # m, pads 5th-95th percentile extent crop
+DEPTH_CROP_RADIUS_PX = 160        # px around object projection for depth obstacle check
+TARGET_EXCLUSION_PAD = 0.012      # m added to object half-extent to ignore its own points
 
 GRASP_EMPTY_WIDTH = 0.003  # per finger (m): closed further than this means nothing held
 FINGER_STABLE_WINDOW = 0.3  # s of finger samples that must not move to call a grasp done
@@ -130,13 +144,139 @@ def place_z(target_top_z, object_height):
     return target_top_z + object_height - GRASP_DEPTH + PLACE_CLEARANCE
 
 
-def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height):
+def _depth_obstacles(obj_xy, obj_extent, pick_z, depth_image):
+    """Extract nearby 3D obstacle points (N, 3) around obj_xy from depth_image."""
+    u0, v0 = camera_model.project([obj_xy[0], obj_xy[1], pick_z + GRASP_DEPTH])
+    if not (np.isfinite(u0) and np.isfinite(v0)):
+        return np.empty((0, 3), dtype=np.float64)
+    h, w = depth_image.shape[:2]
+    u1 = max(0, int(u0) - DEPTH_CROP_RADIUS_PX)
+    u2 = min(w, int(u0) + DEPTH_CROP_RADIUS_PX)
+    v1 = max(0, int(v0) - DEPTH_CROP_RADIUS_PX)
+    v2 = min(h, int(v0) + DEPTH_CROP_RADIUS_PX)
+    if u2 <= u1 or v2 <= v1:
+        return np.empty((0, 3), dtype=np.float64)
+    vs, us = np.mgrid[v1:v2:2, u1:u2:2]
+    ds = depth_image[vs, us]
+    valid = np.isfinite(ds) & (ds > camera_model.NEAR) & (ds < 2.0)
+    if not np.any(valid):
+        return np.empty((0, 3), dtype=np.float64)
+    pts = camera_model.backproject(us[valid], vs[valid], ds[valid])
+    half_obj = 0.5 * max(float(obj_extent[0]), float(obj_extent[1])) if obj_extent else 0.025
+    r_obj = half_obj + TARGET_EXCLUSION_PAD
+    dists = np.hypot(pts[:, 0] - obj_xy[0], pts[:, 1] - obj_xy[1])
+    keep = (
+        (pts[:, 2] > max(0.012, pick_z - 0.01))
+        & (pts[:, 2] < pick_z + 0.14)
+        & (dists > r_obj)
+        & (dists <= GRIPPER_HALF_Y + 0.04)
+    )
+    return pts[keep]
+
+
+def _point_clearance(obj_xy, yaw, pick_z, obs_pts):
+    """Return min signed xy distance from Z-tiered gripper boxes to obstacle points."""
+    if obs_pts.shape[0] == 0:
+        return float('inf')
+    cos_y = float(np.cos(yaw))
+    sin_y = float(np.sin(yaw))
+    dx = obs_pts[:, 0] - obj_xy[0]
+    dy = obs_pts[:, 1] - obj_xy[1]
+    is_hand = obs_pts[:, 2] >= (pick_z + HAND_MIN_Z_REL)
+    hx = np.where(is_hand, GRIPPER_HALF_X, FINGER_HALF_X)
+    hy = np.where(is_hand, GRIPPER_HALF_Y, FINGER_HALF_Y)
+    clear_x = np.abs(dx * cos_y + dy * sin_y) - hx
+    clear_y = np.abs(-dx * sin_y + dy * cos_y) - hy
+    clr = np.where(
+        (clear_x > 0.0) | (clear_y > 0.0),
+        np.hypot(np.maximum(clear_x, 0.0), np.maximum(clear_y, 0.0)),
+        np.maximum(clear_x, clear_y),
+    )
+    return float(np.min(clr))
+
+
+def _detection_clearance(obj_xy, yaw, obstacles):
+    """Return min signed xy distance from rotated gripper box to obstacle circles."""
+    cos_y = float(np.cos(yaw))
+    sin_y = float(np.sin(yaw))
+    min_clr = float('inf')
+    for nx, ny, radius in obstacles:
+        dx = nx - obj_xy[0]
+        dy = ny - obj_xy[1]
+        clear_x = abs(dx * cos_y + dy * sin_y) - (GRIPPER_HALF_X + radius)
+        clear_y = abs(-dx * sin_y + dy * cos_y) - (GRIPPER_HALF_Y + radius)
+        if clear_x > 0.0 or clear_y > 0.0:
+            clr = float(np.hypot(max(clear_x, 0.0), max(clear_y, 0.0)))
+        else:
+            clr = float(max(clear_x, clear_y))
+        if clr < min_clr:
+            min_clr = clr
+    return min_clr
+
+
+def choose_pick_yaw(obj_xy, obj_name, detections, depth_image=None,
+                    obj_extent=None, pick_z=0.02):
+    """
+    Pick a gripper yaw (rad) that avoids colliding with nearby obstacles.
+
+    Uses 3D depth points around obj_xy when depth_image is available (catches
+    unlabelled obstacles), falling back to detected neighbours otherwise.
+    Defaults to 0.0 when already clear; otherwise tries pi/2 first and then
+    a coarse angle sweep maximising signed xy clearance.
+    """
+    if depth_image is not None:
+        obs_pts = _depth_obstacles(obj_xy, obj_extent, pick_z, depth_image)
+        if obs_pts.shape[0] == 0:
+            return 0.0
+
+        def clearance(yaw):
+            return _point_clearance(obj_xy, yaw, pick_z, obs_pts)
+    else:
+        obstacles = []
+        for name, det in detections.items():
+            if name == obj_name or det.get('position') is None:
+                continue
+            nx, ny = float(det['position'][0]), float(det['position'][1])
+            ext = det.get('extent')
+            if ext is not None and len(ext) >= 2:
+                radius = 0.5 * max(float(ext[0]), float(ext[1])) + NEIGHBOUR_RADIUS_PAD
+            else:
+                radius = NEIGHBOUR_DEFAULT_RADIUS + NEIGHBOUR_RADIUS_PAD
+            if np.hypot(nx - obj_xy[0], ny - obj_xy[1]) <= GRIPPER_HALF_Y + radius + 0.05:
+                obstacles.append((nx, ny, radius))
+        if not obstacles:
+            return 0.0
+
+        def clearance(yaw):
+            return _detection_clearance(obj_xy, yaw, obstacles)
+
+    if clearance(0.0) >= GRIPPER_CLEARANCE_MARGIN:
+        return 0.0
+    if clearance(np.pi / 2.0) >= GRIPPER_CLEARANCE_MARGIN:
+        return float(np.pi / 2.0)
+
+    candidates = [0.0, np.pi / 2.0] + [
+        float(np.deg2rad(deg)) for deg in (45, -45, 30, -30, 60, -60, 15, -15, 75, -75)
+    ]
+    best_yaw = 0.0
+    best_clr = clearance(0.0)
+    for yaw in candidates[1:]:
+        clr = clearance(yaw)
+        if clr > best_clr + 1e-6:
+            best_clr = clr
+            best_yaw = yaw
+    return best_yaw
+
+
+def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height,
+                    obj_extent=None, expected_extent=None):
     """
     3D placement check.
 
     Success iff the object's xy is within the target's extent (per axis, inset by
-    VERIFY_XY_MARGIN, at least VERIFY_MIN_XY_TOL) and its top is at
-    target top + object height (within VERIFY_Z_TOL).
+    VERIFY_XY_MARGIN, at least VERIFY_MIN_XY_TOL), its top is at
+    target top + object height (within VERIFY_Z_TOL), and (when both extents are
+    available) its top-surface footprint matches what was seen at LOCATING.
     Returns (result, reason, placement_error_m), placement error being the xy distance.
     """
     dx = obj_pos[0] - target_pos[0]
@@ -151,6 +291,19 @@ def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height
     dz = obj_top_z - (target_pos[2] + object_height)
     if abs(dz) > VERIFY_Z_TOL:
         return 'failure', f'object at wrong height (dz {dz * 100:.1f} cm)', err
+    if obj_extent is not None and expected_extent is not None:
+        cur = sorted(float(v) for v in obj_extent[:2])
+        ref = sorted(float(v) for v in expected_extent[:2])
+        if cur[0] > 0.0 and ref[0] > 0.0:
+            cur_ar = cur[1] / cur[0]
+            ref_ar = ref[1] / ref[0]
+            ar_ratio = max(cur_ar / ref_ar, ref_ar / cur_ar)
+            scale_ratio = max(
+                max(cur[0] / ref[0], ref[0] / cur[0]),
+                max(cur[1] / ref[1], ref[1] / cur[1]),
+            )
+            if ar_ratio > VERIFY_EXTENT_RATIO or scale_ratio > VERIFY_EXTENT_RATIO:
+                return 'failure', 'object fell over (top surface changed shape)', err
     return 'success', 'object on target', err
 
 
@@ -177,6 +330,8 @@ class PlannerNode(Node):
         self.object_pos = None   # grasp target [x, y, z]
         self.target_pos = None   # target top-surface centre [x, y, top_z]
         self.object_height = DEFAULT_OBJECT_HEIGHT
+        self.object_extent = None  # [dx, dy] top-surface extent stored at LOCATING
+        self.pick_yaw = 0.0
         self.target_info = None  # {'source': '3d'|'2d', 'extent', 'pixel'} stored at LOCATING
         self.current_joints = None
         self.detect_ema = {}
@@ -259,6 +414,8 @@ class PlannerNode(Node):
         self.object_pos = None
         self.target_pos = None
         self.object_height = DEFAULT_OBJECT_HEIGHT
+        self.object_extent = None
+        self.pick_yaw = 0.0
         self.target_info = None
         self.detect_ema = {}
         self.prev_cmd = None  # re-seed the command ramp from the measured joints
@@ -308,12 +465,15 @@ class PlannerNode(Node):
                 # height equals its top_z.
                 height = obj['top_z']
                 xy = obj['position'][:2]
+                extent = list(obj['extent'][:2]) if obj['extent'] is not None else None
             else:
                 world = self.pixel_to_world(*obj['pixel'], plane_z=OBJECT_PLANE_Z)
                 height = DEFAULT_OBJECT_HEIGHT
                 xy = world[:2] if world else None
+                extent = None
             if xy is not None:
                 self.object_height = height
+                self.object_extent = extent
                 self.object_pos = [xy[0], xy[1], grasp_z(height)]
 
         tgt = detections.get(tgt_name)
@@ -331,8 +491,16 @@ class PlannerNode(Node):
                     self.target_info = {'source': '2d', 'extent': None, 'pixel': [u, v]}
 
         if self.object_pos and self.target_pos:
+            all_dets = {**self.detect_ema, **detections}
+            desired_yaw = choose_pick_yaw(
+                self.object_pos[:2], obj_name, all_dets,
+                depth_image=self.depth_image,
+                obj_extent=self.object_extent,
+                pick_z=self.object_pos[2])
+            self.pick_yaw = self._best_pick_yaw(self.object_pos, desired_yaw)
             self.get_logger().info(
-                f'Located {obj_name} (height {self.object_height:.3f}) grasp at '
+                f'Located {obj_name} (height {self.object_height:.3f}, '
+                f'yaw {np.degrees(self.pick_yaw):.0f} deg) grasp at '
                 f'{np.round(self.object_pos, 3).tolist()}, {tgt_name} top at '
                 f'{np.round(self.target_pos, 3).tolist()} ({self.target_info["source"]})')
             self.set_state('MOVING_TO_PICK')
@@ -346,7 +514,8 @@ class PlannerNode(Node):
         if obj['position'] is not None and info.get('source') == '3d':
             result, reason, err = check_placement(
                 obj['position'], obj['top_z'], self.target_pos,
-                info.get('extent'), self.object_height)
+                info.get('extent'), self.object_height,
+                obj_extent=obj.get('extent'), expected_extent=self.object_extent)
             self.finish(result, f'{result.upper()}: placement check', reason, err)
             return
         # 2D fallback: no 3D position for the object or the target.
@@ -391,8 +560,45 @@ class PlannerNode(Node):
         point = self.cam_pos + t * ray_dir
         return [float(point[0]), float(point[1]), float(plane_z)]
 
-    def calculate_ik(self, target_pos):
-        target_orn = p.getQuaternionFromEuler([np.pi, 0, 0])  # gripper pointing down
+    def _best_pick_yaw(self, target_pos, desired_yaw):
+        """Pick between desired_yaw and its 180-deg equivalent by lowest IK error."""
+        if abs(desired_yaw) < 1e-6:
+            return 0.0
+        alt_yaw = desired_yaw - float(np.copysign(np.pi, desired_yaw))
+        seed = (self.current_joints[:NUM_ARM_JOINTS]
+                if self.current_joints is not None
+                and len(self.current_joints) >= NUM_ARM_JOINTS
+                else HOME_JOINTS)
+        best_yaw = desired_yaw
+        best_err = float('inf')
+        hover_pos = [target_pos[0], target_pos[1], HOVER_Z]
+        for yaw in (desired_yaw, alt_yaw):
+            orn = p.getQuaternionFromEuler([np.pi, 0, yaw])
+            for i, q in enumerate(seed):
+                p.resetJointState(self.robot_id, i, q, physicsClientId=self.ik_client)
+            q_hover = p.calculateInverseKinematics(
+                self.robot_id, EE_LINK, hover_pos, orn,
+                residualThreshold=0.001, maxNumIterations=100,
+                physicsClientId=self.ik_client)
+            for i in range(NUM_ARM_JOINTS):
+                p.resetJointState(self.robot_id, i, q_hover[i], physicsClientId=self.ik_client)
+            q_pick = p.calculateInverseKinematics(
+                self.robot_id, EE_LINK, target_pos, orn,
+                residualThreshold=0.001, maxNumIterations=100,
+                physicsClientId=self.ik_client)
+            for i in range(NUM_ARM_JOINTS):
+                p.resetJointState(self.robot_id, i, q_pick[i], physicsClientId=self.ik_client)
+            fk_pos = p.getLinkState(
+                self.robot_id, EE_LINK, computeForwardKinematics=True,
+                physicsClientId=self.ik_client)[4]
+            err = float(np.linalg.norm(np.array(fk_pos) - np.array(target_pos)))
+            if err < best_err:
+                best_err = err
+                best_yaw = yaw
+        return best_yaw
+
+    def calculate_ik(self, target_pos, yaw=0.0):
+        target_orn = p.getQuaternionFromEuler([np.pi, 0, yaw])  # gripper pointing down
         # Seed IK with the measured joints to avoid jumps between solutions.
         if self.current_joints is not None:
             for i in range(min(NUM_ARM_JOINTS, len(self.current_joints))):
@@ -435,7 +641,9 @@ class PlannerNode(Node):
         target_key, gripper, min_t, max_t, next_state = STATES[self.state]
         if self.state_arm_target is None:
             # Solve IK once per state, seeded from the measured configuration.
-            self.state_arm_target = self.calculate_ik(self.arm_target_position(target_key))
+            yaw = self.pick_yaw if target_key in ('pick_hover', 'pick') else 0.0
+            self.state_arm_target = self.calculate_ik(
+                self.arm_target_position(target_key), yaw=yaw)
 
         self.publish_joints(self.state_arm_target, gripper)
 
