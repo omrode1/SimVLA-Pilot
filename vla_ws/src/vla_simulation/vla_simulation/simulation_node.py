@@ -11,6 +11,8 @@ from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float64MultiArray
 
+from vla_simulation.scene import DEFAULT_LAYOUT, random_layout, spawn_scene
+
 PHYSICS_HZ = 240
 CAMERA_EVERY_N_STEPS = 24      # 10 Hz in simulated time
 JOINT_STATE_EVERY_N_STEPS = 8  # 30 Hz in simulated time
@@ -42,6 +44,8 @@ class VLASimulationNode(Node):
 
         self.declare_parameter('use_gui', True)
         self.use_gui = self.get_parameter('use_gui').get_parameter_value().bool_value
+        self.declare_parameter('scene_seed', -1)
+        self.scene_seed = self.get_parameter('scene_seed').get_parameter_value().integer_value
 
         self.physics_client = p.connect(p.GUI if self.use_gui else p.DIRECT)
         p.setAdditionalSearchPath(pybullet_data.getDataPath())
@@ -105,32 +109,14 @@ class VLASimulationNode(Node):
         self.cam_info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         self.cam_info.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
 
-    def spawn_box(self, half_extents, rgba, position, mass):
-        visual = p.createVisualShape(p.GEOM_BOX, halfExtents=half_extents, rgbaColor=rgba)
-        collision = p.createCollisionShape(p.GEOM_BOX, halfExtents=half_extents)
-        return p.createMultiBody(baseMass=mass, baseCollisionShapeIndex=collision,
-                                 baseVisualShapeIndex=visual, basePosition=position)
-
-    def spawn_cylinder(self, radius, height, rgba, position, mass):
-        visual = p.createVisualShape(p.GEOM_CYLINDER, radius=radius, length=height,
-                                     rgbaColor=rgba)
-        collision = p.createCollisionShape(p.GEOM_CYLINDER, radius=radius, height=height)
-        return p.createMultiBody(baseMass=mass, baseCollisionShapeIndex=collision,
-                                 baseVisualShapeIndex=visual, basePosition=position)
-
     def spawn_scene(self):
-        cube = [0.025, 0.025, 0.025]
-        self.platform_id = self.spawn_box([0.15, 0.15, 0.02], [0, 0, 1, 1], [0.5, 0.3, 0.02], 0)
-        self.cube_id = self.spawn_box(cube, [1, 0, 0, 1], [0.5, -0.2, 0.025], 0.1)
-        self.green_cube_id = self.spawn_box(cube, [0, 1, 0, 1], [0.6, -0.2, 0.025], 0.1)
-        self.yellow_cyl_id = self.spawn_cylinder(
-            0.025, 0.05, [1, 1, 0, 1], [0.4, -0.2, 0.025], 0.1)
-        # White cup-like cylinder for YOLO to detect.
-        self.cup_id = self.spawn_cylinder(0.035, 0.09, [1, 1, 1, 1], [0.45, -0.05, 0.045], 0.15)
-
-        for body in (self.cube_id, self.green_cube_id, self.yellow_cyl_id, self.cup_id):
-            p.changeDynamics(body, -1, lateralFriction=1.0,
-                             spinningFriction=0.001, rollingFriction=0.001)
+        layout = DEFAULT_LAYOUT if self.scene_seed < 0 else random_layout(self.scene_seed)
+        self.scene_bodies = spawn_scene(layout, client_id=self.physics_client)
+        self.platform_id = self.scene_bodies['blue_platform']
+        self.cube_id = self.scene_bodies['red_cube']
+        self.green_cube_id = self.scene_bodies['green_cube']
+        self.yellow_cyl_id = self.scene_bodies['yellow_cylinder']
+        self.cup_id = self.scene_bodies['cup']
 
         self.get_logger().info(
             'Scene Spawned: Red/Green Cubes, Yellow Cylinder, Blue Platform, White Cup.')
