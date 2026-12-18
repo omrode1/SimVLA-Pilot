@@ -65,10 +65,16 @@ vla_ws/src/
                    vlm_planner_node.py  default planner: command -> plan -> runs steps, retries/replans on failure
                    llm_node.py          keyword parser (planner:=keyword; also the VLM fallback)
                    planner_node.py      pick-and-place state machine + IK (one step at a time)
+  vla_demo/        demo_ui_node.py      interactive web demo (Flask, 127.0.0.1:8080): live camera with
+                                        detection overlays, command box, spawn/remove/reset (#10)
+                   demo_recorder.py     scripted demo -> MP4
 scripts/eval_planner.py   offline eval of the VLM planner (14 fixed requests)
 scripts/sim_harness.py    ground-truth eval of pick-and-place/stacking: physics + perception + real
                           PlannerNode in one process on sim time, seeded layouts (see Evaluation)
 scripts/e2e/inject_drop.py  ROS end-to-end failure injection (needs launch arg sim_debug:=True)
+scripts/datagen/          demo generator for imitation learning (#11): generate_demos.py records scripted-
+                          expert episodes (front + wrist camera 224 px, state/action 8-D, 10 Hz);
+                          to_lerobot.py (run with venv-lerobot) writes a LeRobot v0.7 dataset
 scripts/check_joints.py   lists Panda joint indices
 ```
 
@@ -84,9 +90,12 @@ scripts/check_joints.py   lists Panda joint indices
 | `/camera/image_raw`, `/camera/depth/image_raw`, `/camera/camera_info` | Image (rgb8 / 32FC1 metres, optical-axis depth), CameraInfo | 640x480, vertical FOV 60° |
 | `/joint_commands`, `/joint_states` | Float64MultiArray | 7 arm joints + 2 finger joints |
 | `/clock` | rosgraph_msgs/Clock | simulated time (240 Hz steps) |
+| `/sim/spawn`, `/sim/remove`, `/sim/reset` | String JSON | `{"shape": cube\|cylinder\|ball, "color", "position"?: [x, y]}`, `{"label"}`, `{}` (#10) |
+| `/sim/objects`, `/sim/events` | String JSON | object registry (transient-local; perception builds its HSV ranges from it), spawn/remove events |
 | `/sim/debug/set_pose` | String JSON | testing only (`sim_debug:=True`): `{"label", "position": [x, y, z]}` teleports an object upright |
 
-Labels: `red_cube`, `green_cube`, `yellow_cylinder`, `cup`, `blue_platform` (static, never picked).
+Spawned objects are labelled `<color>_<shape>` (colours: red, orange, yellow, green, cyan, purple,
+pink; blue is reserved for the platform; one object per colour). Default labels: `red_cube`, `green_cube`, `yellow_cylinder`, `cup`, `blue_platform` (static, never picked).
 
 ## Setup, build, test, run
 
@@ -103,6 +112,7 @@ for p in vla_brain vla_perception vla_simulation; do (cd src/$p && python -m pyt
 
 ros2 launch vla_simulation vla_system.launch.py use_gui:=False            # VLM planner (default)
 ros2 launch vla_simulation vla_system.launch.py planner:=keyword          # no VLM
+ros2 launch vla_simulation vla_system.launch.py demo:=True    # + web demo at http://127.0.0.1:8080
 ros2 topic pub --once /user_command std_msgs/msg/String "{data: 'put the red cube on the platform'}"
 ros2 topic echo /planner/response
 python3 scripts/eval_planner.py -v     # needs Ollama + `ollama pull qwen2.5vl:3b`
@@ -121,9 +131,19 @@ Recovery (issue #5): inject one failure per episode and score the whole task (fa
 ```bash
 python scripts/sim_harness.py --scenario recovery --inject all --layout random --seeds 0-19   # keyword replanner
 python scripts/sim_harness.py --scenario recovery --inject all --seeds 0-4 --replanner vlm --max-retries 0
+python scripts/sim_harness.py --scenario single --inject tip --layout random --seeds 0-19  # fallen check per yaw
+python scripts/sim_harness.py --scenario restack --layout random --seeds 0-19  # pick from a stack (#9)
 ```
 `--max-retries 0` sends every failure to the replanner; without it nearly everything recovers by a
 plain retry and the VLM path is never exercised (that is how the VLM false-"done" bugs were found).
+Demonstrations (#11; training seeds start at 1000, layouts 0-19 stay for evaluation):
+```bash
+python scripts/datagen/generate_demos.py --seeds 1000-1119 --out data/raw/w0   # one worker; run several
+venv-lerobot/bin/python scripts/datagen/to_lerobot.py --raw data/raw --root <dataset dir> --overwrite
+```
+`venv-lerobot` is a separate venv with `lerobot[smolvla,dataset,training]==0.7.1` (torch CUDA); `data/`
+is gitignored. Never let LeRobot log or push to the Hub: pass `--trackio.enable=false` and
+`--policy.push_to_hub=false` to `lerobot-train`.
 Code style: ament flake8 (single quotes, google import order, max line 99) and pep257 — the tests fail otherwise.
 
 ## Key design decisions (and why) — do not undo without evidence
@@ -159,6 +179,15 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 - **Fallen-object reference (#5)**: the verifier compares against the object's *first-seen* footprint
   (objects start upright); a retry after knocking an object over must not take the lying footprint as
   normal (that passed a cylinder placed on its side).
+- **Free spot on a large target (#10)**: `choose_place_xy` releases on the part of a large target's top
+  face furthest from objects already standing there (with finger clearance). Releasing everything at
+  the platform centre shoved an earlier object off the platform, unnoticed (each step only verifies its
+  own object). Empty or small targets still give the centre.
+- **Oriented footprint and real heights (#9)**: perception adds `oriented_extent` [long, short] and
+  `yaw` (minAreaRect after an IQR fence on the top-surface points); the fallen check compares oriented
+  footprints when both are present (the axis-aligned extent missed cylinders tipped at 30-60 deg yaw:
+  15/20 false successes). The planner remembers each object's height when first seen (objects start on
+  the floor) and uses it for place height and verification, so picking from a stack works.
 - **VLM planner** (`vlm_planner.py`): Ollama `/api/chat` with a JSON-schema `format` whose enums are
   the *visible* labels. The `object` enum includes static labels on purpose — restricting it made
   the model silently substitute another object; `validate_plan` rejects static/unknown/self-placement.
@@ -175,7 +204,13 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-18 (issue #7 PR: Ollama on GPU; builds on #5 replanning and recovery):
+As of 2026-12-19 (#11 PR: demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+- #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
+  ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
+  (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
+- #9: tipped cylinder caught at every yaw (0/30/45/60/90 deg: 20/20, was 5/20), 0 false successes;
+  restack 20/20 (planned height 0.052 m vs true 0.050 m); recovery tip 0 false "done" (tipped
+  cylinders end `failed`); recovery drop 40/40, nudge 40/40, move 39/40 (seeds 0-9), 0 false "done".
 - Harness, random layouts 0-19, no injection: single 60/60, stack 20/20, 0 false successes/failures.
 - Recovery, layouts 0-19, keyword replanner: drop 80/80, nudge 80/80, move 78/80, **0 false "done"**.
 - Recovery with forced VLM replans (`--max-retries 0`, layouts 0-4): drop 19/20, nudge 20/20,
@@ -185,16 +220,15 @@ As of 2026-12-18 (issue #7 PR: Ollama on GPU; builds on #5 replanning and recove
   whole run takes 75 s (161 s on CPU): first plan with image 16.6 s, replan 2.8 s (was ~53 s).
 - Ollama runs on the GPU (#7, official installer v0.40.24): peak VRAM 4.2 / 6 GB with the full stack.
 - VLM eval: plan 14/14, replan 7/7, median 0.7 s per call on GPU (3.3 s / 7.4 s on CPU).
-- Tests: 222 unit/lint tests pass (vla_brain 162, vla_perception 26, vla_simulation 34).
+- Tests: 259 unit/lint tests pass (vla_brain 174, vla_perception 46, vla_simulation 39).
 
 ## Known issues / next steps (in priority order)
 
 1. A knocked-over cylinder cannot be recovered (no skill to stand it up): those episodes end
    `failed` (correctly). In the harness's `move` injection the gripper sometimes flings the moved
    object out of reach (physics), which caps forced-replan recovery at ~70% for `move`.
-2. Fallen-object check uses world-axis-aligned top-surface extents: a cylinder that falls at ~45 deg
-   yaw could look upright. Fix: oriented extents (PCA) in perception. Object height assumes the object
-   is picked from the floor (re-stacking a stacked object would get the wrong height).
+2. Object heights assume every object starts on the floor (first-seen height); an object that starts
+   stacked would get the wrong height. A cylinder lying on its side still cannot be stood up.
 3. The first VLM plan with the camera image still takes ~17 s on GPU (image encoding; later calls
    ~1-3 s). If Ollama ever shows `CPU` in `ollama ps`, it was reinstalled as a snap (CPU only).
 4. Perception: colour thresholds for the primitives (largest blob per colour, so only one object per

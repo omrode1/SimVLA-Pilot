@@ -9,6 +9,7 @@ from cv_bridge import CvBridge
 import numpy as np
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from ultralytics import YOLO
@@ -31,6 +32,13 @@ COLOR_RANGES = {
     'yellow_cylinder': ([0, 100, 100], [50, 255, 255]),
     'blue_platform': ([100, 0, 0], [255, 50, 50]),
 }
+
+# HSV range defaults for registry-driven segmentation (OpenCV H in [0, 179]).
+HSV_ACHROMATIC_SAT = 80
+HSV_MIN_SAT = 100
+HSV_MIN_VAL = 50
+HSV_MAX_HUE_HALF_WIDTH = 10
+HSV_MIN_HUE_HALF_WIDTH = 2
 
 MIN_COMPONENT_AREA = 50
 FLOOR_Z_THRESHOLD = 0.005
@@ -149,8 +157,77 @@ def _build_detection(pixel, us, vs, depth_m):
     }
 
 
-def detect_objects(bgr, depth_m=None, yolo_boxes=None) -> dict:
-    """Detect objects from a BGR image, optional depth map, and optional YOLO boxes."""
+def _rgb_to_hsv(color_rgb) -> tuple[int, int, int]:
+    """Convert an RGB sequence (0..1 or 0..255) to an OpenCV HSV tuple."""
+    vals = [float(c) for c in color_rgb[:3]]
+    scale = 255.0 if max(vals) <= 1.0 else 1.0
+    r, g, b = (int(round(max(0.0, min(255.0, v * scale)))) for v in vals)
+    bgr_px = np.uint8([[[b, g, r]]])
+    h, s, v = cv2.cvtColor(bgr_px, cv2.COLOR_BGR2HSV)[0, 0]
+    return int(h), int(s), int(v)
+
+
+def _hue_interval_bounds(
+    hue: int, half_left: int, half_right: int
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Return 1 or 2 OpenCV HSV (lower, upper) tuples around hue."""
+    lo = hue - half_left
+    hi = hue + half_right
+    intervals = []
+    if lo < 0:
+        intervals.append((lo + 180, 179))
+        intervals.append((0, hi))
+    elif hi > 179:
+        intervals.append((lo, 179))
+        intervals.append((0, hi - 180))
+    else:
+        intervals.append((lo, hi))
+    return [
+        (
+            np.array([a, HSV_MIN_SAT, HSV_MIN_VAL], dtype=np.uint8),
+            np.array([b, 255, 255], dtype=np.uint8),
+        )
+        for a, b in intervals
+    ]
+
+
+def build_hsv_ranges(registry: dict) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+    """Build non-overlapping OpenCV HSV mask ranges from a /sim/objects registry dict."""
+    chromatic = []
+    for label, meta in (registry or {}).items():
+        if not isinstance(meta, dict):
+            continue
+        rgb = meta.get('color_rgb')
+        if not rgb or len(rgb) < 3:
+            continue
+        hue, sat, val = _rgb_to_hsv(rgb)
+        # Skip achromatic colours (e.g. white cup stays YOLO-only).
+        if sat < HSV_ACHROMATIC_SAT or val < HSV_MIN_VAL:
+            continue
+        chromatic.append((label, hue))
+
+    ranges = {}
+    for label, hue in chromatic:
+        others = [other_h for other_lbl, other_h in chromatic if other_lbl != label]
+        dist_ccw = [((hue - oh) % 180) for oh in others if oh != hue]
+        dist_cw = [((oh - hue) % 180) for oh in others if oh != hue]
+        if dist_ccw:
+            half_left = min(
+                HSV_MAX_HUE_HALF_WIDTH,
+                max(HSV_MIN_HUE_HALF_WIDTH, (min(dist_ccw) - 1) // 2),
+            )
+            half_right = min(
+                HSV_MAX_HUE_HALF_WIDTH,
+                max(HSV_MIN_HUE_HALF_WIDTH, (min(dist_cw) - 1) // 2),
+            )
+        else:
+            half_left = half_right = HSV_MAX_HUE_HALF_WIDTH
+        ranges[label] = _hue_interval_bounds(hue, half_left, half_right)
+    return ranges
+
+
+def detect_objects(bgr, depth_m=None, yolo_boxes=None, hsv_ranges=None) -> dict:
+    """Detect objects from BGR, optional depth map, YOLO boxes, and optional HSV ranges."""
     detections = {}
     h, w = bgr.shape[:2]
 
@@ -172,10 +249,23 @@ def detect_objects(bgr, depth_m=None, yolo_boxes=None) -> dict:
                 us = vs = np.empty(0, dtype=np.intp)
             detections[label] = _build_detection(pixel, us, vs, depth_m)
 
-    for label, (lower, upper) in COLOR_RANGES.items():
+    if hsv_ranges is not None:
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        mask_items = []
+        for label, bounds_list in hsv_ranges.items():
+            mask = np.zeros((h, w), dtype=np.uint8)
+            for lower, upper in bounds_list:
+                mask = cv2.bitwise_or(mask, cv2.inRange(hsv, lower, upper))
+            mask_items.append((label, mask))
+    else:
+        mask_items = [
+            (label, cv2.inRange(bgr, np.array(lower), np.array(upper)))
+            for label, (lower, upper) in COLOR_RANGES.items()
+        ]
+
+    for label, mask in mask_items:
         if label in detections:
             continue
-        mask = cv2.inRange(bgr, np.array(lower), np.array(upper))
         num_labels, comp_labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
         if num_labels <= 1:
             continue
@@ -212,6 +302,14 @@ class PerceptionNode(Node):
         self.depth_by_stamp = OrderedDict()
         self.has_received_depth = False
         self.pending_rgb = None
+        self.hsv_ranges = None
+
+        objects_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.create_subscription(String, '/sim/objects', self.objects_callback, objects_qos)
 
         self.subscription = self.create_subscription(
             Image, '/camera/image_raw', self.image_callback, 10)
@@ -240,8 +338,23 @@ class PerceptionNode(Node):
                     boxes[label] = (x1, y1, x2, y2)
         return boxes
 
+    def objects_callback(self, msg):
+        """Update dynamic HSV colour ranges from the /sim/objects registry."""
+        try:
+            registry = json.loads(msg.data)
+            if not isinstance(registry, dict):
+                raise ValueError('expected JSON object')
+        except ValueError as e:
+            self.get_logger().warning(f'Invalid /sim/objects JSON: {e}')
+            return
+        self.hsv_ranges = build_hsv_ranges(registry)
+        self.get_logger().info(
+            f'Updated HSV ranges for {len(self.hsv_ranges)} objects: '
+            f'{sorted(self.hsv_ranges)}')
+
     def _publish_detections(self, bgr, depth_m, yolo_boxes):
-        detections = detect_objects(bgr, depth_m=depth_m, yolo_boxes=yolo_boxes)
+        detections = detect_objects(
+            bgr, depth_m=depth_m, yolo_boxes=yolo_boxes, hsv_ranges=self.hsv_ranges)
         if detections:
             self.detection_pub.publish(String(data=json.dumps(detections)))
 

@@ -166,3 +166,166 @@ def test_inject_none_matches_default_single_episode(tmp_path):
     assert d1['summary'][0]['scenario'] == 'single'
     assert d1['summary'][0]['gt_success_count'] == 3
     assert d1['summary'][0]['false_successes'] == 0
+
+
+def test_tip_in_inject_modes():
+    assert 'tip' in sim_harness.INJECT_MODES
+    assert set(sim_harness.TIP_YAW_CHOICES_DEG) == {0, 30, 45, 60, 90}
+
+
+def test_summarize_tip_by_yaw_single_and_recovery(capsys):
+    eps = [
+        {
+            'scenario': 'single',
+            'injected_yaw_deg': 0,
+            'false_success': False,
+            'steps': [{'planner_result': 'failure', 'reason_code': 'fell_over'}],
+        },
+        {
+            'scenario': 'single',
+            'layout': 'random',
+            'seed': 1,
+            'injected_yaw_deg': 45,
+            'false_success': True,
+            'steps': [{'object': 'yellow_cylinder', 'target': 'blue_platform',
+                       'planner_result': 'success', 'reason_code': None,
+                       'gt_success': False, 'xy_error': 0.01,
+                       'gt_details': {'tilt_deg': 90.0, 'dz': 0.0}}],
+        },
+        {
+            'scenario': 'recovery',
+            'inject': 'tip',
+            'seed': 2,
+            'task': 'yellow_cylinder -> blue_platform',
+            'final_decision': 'failed',
+            'gt_success': False,
+            'injected_yaw_deg': 45,
+            'false_done': False,
+            'history': [{'object': 'yellow_cylinder', 'target': 'blue_platform',
+                         'result': 'failure', 'reason_code': 'fell_over'}],
+        },
+    ]
+    rows = sim_harness.summarize_tip_by_yaw(eps)
+    assert len(rows) == 3
+    by_key = {(r['scenario'], r['yaw_deg']): r for r in rows}
+    assert by_key[('single', 0)]['detection_rate'] == pytest.approx(1.0)
+    assert by_key[('single', 0)]['false_count'] == 0
+    assert by_key[('single', 45)]['detection_rate'] == pytest.approx(0.0)
+    assert by_key[('single', 45)]['false_count'] == 1
+    assert by_key[('recovery', 45)]['detection_rate'] == pytest.approx(1.0)
+
+    sim_harness.print_summary([], eps)
+    out = capsys.readouterr().out
+    assert 'Tip detection by yaw:' in out
+    assert 'fell_over:1' in out
+
+
+def test_summarize_restack_counts_step1_failures_separately(capsys):
+    eps = [
+        {
+            'scenario': 'restack',
+            'seed': 0,
+            'step1_ok': True,
+            'step1_failed': False,
+            'step1_false_success': False,
+            'planner_success': True,
+            'gt_success': True,
+            'false_success': False,
+            'false_failure': False,
+            'xy_error': 0.01,
+            'planner_object_height': 0.05,
+            'true_object_height': 0.05,
+            'planner_place_z': 0.07,
+            'true_place_z': 0.07,
+            'steps': [{'planner_result': 'success', 'gt_success': True,
+                       'xy_error': 0.01, 'gt_details': {'dz': 0.0}}],
+        },
+        {
+            'scenario': 'restack',
+            'seed': 1,
+            'step1_ok': False,
+            'step1_failed': True,
+            'step1_false_success': False,
+            'planner_success': False,
+            'gt_success': False,
+            'false_success': False,
+            'false_failure': False,
+            'xy_error': 0.1,
+            'planner_object_height': None,
+            'true_object_height': 0.05,
+            'planner_place_z': None,
+            'true_place_z': None,
+            'steps': [{'planner_result': 'failure', 'gt_success': False,
+                       'xy_error': 0.1, 'gt_details': {'dz': 0.0}}],
+        },
+    ]
+    rows = sim_harness.summarize_episodes(eps)
+    assert len(rows) == 1
+    r = rows[0]
+    assert r['scenario'] == 'restack'
+    assert r['episodes'] == 2
+    assert r['step1_failed_count'] == 1
+    assert r['step2_episodes'] == 1
+    assert r['gt_success_rate'] == pytest.approx(1.0)
+    assert r['mean_planner_object_height'] == pytest.approx(0.05)
+
+    sim_harness.print_summary(rows, eps)
+    out = capsys.readouterr().out
+    assert 's1_fail' in out
+    assert 'step1_failed' in out
+
+
+def test_scenario_all_excludes_restack(monkeypatch):
+    called = []
+    monkeypatch.setattr(sim_harness, 'run_single_episode',
+                        lambda *a, **k: called.append('single') or {
+                            'scenario': 'single', 'gt_success': True, 'planner_success': True,
+                            'false_success': False, 'false_failure': False, 'xy_error': 0.0,
+                            'steps': [{'xy_error': 0.0}]})
+    monkeypatch.setattr(sim_harness, 'run_stack_episode',
+                        lambda *a, **k: called.append('stack') or {
+                            'scenario': 'stack', 'gt_success': True, 'planner_success': True,
+                            'false_success': False, 'false_failure': False, 'xy_error': 0.0,
+                            'steps': [{'xy_error': 0.0}]})
+    monkeypatch.setattr(sim_harness, 'run_restack_episode',
+                        lambda *a, **k: called.append('restack'))
+    monkeypatch.setattr(sim_harness.rclpy, 'init', lambda: None)
+    monkeypatch.setattr(sim_harness.rclpy, 'ok', lambda: False)
+    rc = sim_harness.main(['--scenario', 'all', '--seeds', '0'])
+    assert rc == 0
+    assert 'single' in called
+    assert 'stack' in called
+    assert 'restack' not in called
+
+
+def test_inject_tip_cylinder_only_and_seeded_yaw():
+    was_ok = sim_harness.rclpy.ok()
+    if not was_ok:
+        sim_harness.rclpy.init()
+    layout = sim_harness.DEFAULT_LAYOUT
+    session = None
+    try:
+        session = sim_harness.SimSession(layout, inject_mode='tip', inject_seed=3)
+        # Cube task: must not inject.
+        session.node.current_task = {
+            'action': 'pick_and_place', 'object': 'red_cube', 'target': 'blue_platform'}
+        assert session._inject_tip() is False
+        assert session.injected_yaw_deg is None
+
+        # Cylinder task: resets lying on its side at a yaw in TIP_YAW_CHOICES_DEG.
+        session.node.current_task = {
+            'action': 'pick_and_place', 'object': 'yellow_cylinder', 'target': 'blue_platform'}
+        assert session._inject_tip() is True
+        assert session.injected_yaw_deg in sim_harness.TIP_YAW_CHOICES_DEG
+        gt = sim_harness.evaluate_placement(
+            'yellow_cylinder', 'blue_platform',
+            session.body_ids, session.layout_by_label, session.sim_client)
+        assert gt['upright'] is False
+        assert gt['gt_success'] is False
+        assert gt['tilt_deg'] == pytest.approx(90.0, abs=1.0)
+        assert gt['dz'] == pytest.approx(0.0, abs=1e-3)
+    finally:
+        if session is not None:
+            session.close()
+        if not was_ok and sim_harness.rclpy.ok():
+            sim_harness.rclpy.shutdown()
