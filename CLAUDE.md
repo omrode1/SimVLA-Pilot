@@ -106,6 +106,8 @@ ros2 launch vla_simulation vla_system.launch.py planner:=keyword          # no V
 ros2 topic pub --once /user_command std_msgs/msg/String "{data: 'put the red cube on the platform'}"
 ros2 topic echo /planner/response
 python3 scripts/eval_planner.py -v     # needs Ollama + `ollama pull qwen2.5vl:3b`
+# Ollama: official installer (systemd service `ollama`), NOT the snap (snap = CPU only).
+# `ollama ps` must show 100% GPU. The first call after a load is slow (warm-up), later ones ~75 tok/s.
 ```
 
 ## Evaluation (run before and after any planner/perception/sim change)
@@ -164,21 +166,26 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   learns the pattern, not the labels. `find_ambiguity` (deterministic) turns plans for under-specified
   references ("the cube" with two cubes visible) into a clarifying question — the 3B model guesses.
   Keyword parser is the fallback when Ollama is unreachable.
+  `drop_completed_steps` (#7): a replan that repeats a completed step whose object is still on its
+  target loses that step (seen after the GPU switch: greedy decoding changed and the model re-planned
+  the whole tower, which would pick the red cube back off the platform).
 - **Model choice**: target hardware is an RTX 3050 Laptop 6 GB VRAM / 16 GB RAM. `qwen2.5vl:3b`
   (~3 GB) fits alongside YOLO and the sim. pi0/pi0.5, OpenVLA, GR00T do not fit locally;
   SmolVLA (~450M) is the planned learned-policy candidate (fine-tune on demos from the scripted planner).
 
 ## Status (update with every PR)
 
-As of 2026-12-18 (issue #5 PR: replanning and recovery):
+As of 2026-12-18 (issue #7 PR: Ollama on GPU; builds on #5 replanning and recovery):
 - Harness, random layouts 0-19, no injection: single 60/60, stack 20/20, 0 false successes/failures.
 - Recovery, layouts 0-19, keyword replanner: drop 80/80, nudge 80/80, move 78/80, **0 false "done"**.
 - Recovery with forced VLM replans (`--max-retries 0`, layouts 0-4): drop 19/20, nudge 20/20,
   move 14/20, 0 false "done" (8/60 false "done" before the completeness + footprint fixes).
 - ROS end to end with two injected drops during "red on the platform, then green on top":
-  dropped -> retry -> dropped -> replanning (VLM ~53 s on CPU) -> done; stack correct (camera-checked).
-- VLM eval: plan 14/14, replan 7/7 (`scripts/eval_planner.py`; small set, a baseline).
-- Tests: 219 unit/lint tests pass (vla_brain 159, vla_perception 26, vla_simulation 34).
+  dropped -> retry -> dropped -> replanning -> done; stack correct (camera-checked). On GPU (#7) the
+  whole run takes 75 s (161 s on CPU): first plan with image 16.6 s, replan 2.8 s (was ~53 s).
+- Ollama runs on the GPU (#7, official installer v0.40.24): peak VRAM 4.2 / 6 GB with the full stack.
+- VLM eval: plan 14/14, replan 7/7, median 0.7 s per call on GPU (3.3 s / 7.4 s on CPU).
+- Tests: 222 unit/lint tests pass (vla_brain 162, vla_perception 26, vla_simulation 34).
 
 ## Known issues / next steps (in priority order)
 
@@ -188,8 +195,8 @@ As of 2026-12-18 (issue #5 PR: replanning and recovery):
 2. Fallen-object check uses world-axis-aligned top-surface extents: a cylinder that falls at ~45 deg
    yaw could look upright. Fix: oriented extents (PCA) in perception. Object height assumes the object
    is picked from the floor (re-stacking a stacked object would get the wrong height).
-3. Ollama installed as a **snap** cannot see CUDA → model runs 100% on CPU (~30 s per plan with
-   image; a replan ~50 s in the loop). Fix: official Ollama installer (needs sudo). Check with `ollama ps` (PROCESSOR column).
+3. The first VLM plan with the camera image still takes ~17 s on GPU (image encoding; later calls
+   ~1-3 s). If Ollama ever shows `CPU` in `ollama ps`, it was reinstalled as a snap (CPU only).
 4. Perception: colour thresholds for the primitives (largest blob per colour, so only one object per
    colour); YOLO only finds COCO classes and the harness runs without YOLO (cup invisible there).
    Next: open-vocabulary detection (OWLv2 / Grounding-DINO).
@@ -201,6 +208,6 @@ As of 2026-12-18 (issue #5 PR: replanning and recovery):
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
 
-Roadmap after that: Ollama on GPU → LeRobot data engine (randomised scenes, scripted
+Roadmap after that: LeRobot data engine (randomised scenes, scripted
 expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
 scripted baseline.

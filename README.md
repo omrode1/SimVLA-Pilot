@@ -63,8 +63,11 @@ ros2 launch vla_simulation vla_system.launch.py planner:=keyword  # without the 
 
 The VLM planner needs [Ollama](https://ollama.com) running with the model pulled:
 `ollama pull qwen2.5vl:3b` (about 3 GB; pick another with `model:=<name>`). Install Ollama with its
-official installer rather than the snap: the snap cannot see the NVIDIA CUDA libraries and silently
-runs the model on CPU (planning then takes about 30 s instead of a few seconds; check with `ollama ps`).
+official installer (`curl -fsSL https://ollama.com/install.sh | sh`), not the snap: the snap cannot
+see the NVIDIA CUDA libraries and silently runs the model on CPU. Check with `ollama ps`: the
+PROCESSOR column must say `100% GPU`. Measured on an RTX 3050 Laptop (6 GB): a plan or replan takes
+about 0.7 s (text) and the first plan with the camera image about 17 s, versus 7-70 s on CPU; peak
+VRAM with the whole stack running is about 4.2 GB.
 
 Running a task
 --------------
