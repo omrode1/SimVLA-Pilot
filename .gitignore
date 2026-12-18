@@ -1,4 +1,6 @@
 venv/
+venv-lerobot/
+data/
 __pycache__/
 *.pyc
 

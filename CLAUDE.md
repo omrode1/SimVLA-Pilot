@@ -69,6 +69,9 @@ scripts/eval_planner.py   offline eval of the VLM planner (14 fixed requests)
 scripts/sim_harness.py    ground-truth eval of pick-and-place/stacking: physics + perception + real
                           PlannerNode in one process on sim time, seeded layouts (see Evaluation)
 scripts/e2e/inject_drop.py  ROS end-to-end failure injection (needs launch arg sim_debug:=True)
+scripts/datagen/          demo generator for imitation learning (#11): generate_demos.py records scripted-
+                          expert episodes (front + wrist camera 224 px, state/action 8-D, 10 Hz);
+                          to_lerobot.py (run with venv-lerobot) writes a LeRobot v0.7 dataset
 scripts/check_joints.py   lists Panda joint indices
 ```
 
@@ -126,6 +129,14 @@ python scripts/sim_harness.py --scenario restack --layout random --seeds 0-19  #
 ```
 `--max-retries 0` sends every failure to the replanner; without it nearly everything recovers by a
 plain retry and the VLM path is never exercised (that is how the VLM false-"done" bugs were found).
+Demonstrations (#11; training seeds start at 1000, layouts 0-19 stay for evaluation):
+```bash
+python scripts/datagen/generate_demos.py --seeds 1000-1119 --out data/raw/w0   # one worker; run several
+venv-lerobot/bin/python scripts/datagen/to_lerobot.py --raw data/raw --root <dataset dir> --overwrite
+```
+`venv-lerobot` is a separate venv with `lerobot[smolvla,dataset,training]==0.7.1` (torch CUDA); `data/`
+is gitignored. Never let LeRobot log or push to the Hub: pass `--trackio.enable=false` and
+`--policy.push_to_hub=false` to `lerobot-train`.
 Code style: ament flake8 (single quotes, google import order, max line 99) and pep257 — the tests fail otherwise.
 
 ## Key design decisions (and why) — do not undo without evidence
@@ -182,7 +193,10 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-19 (issue #9 PR: oriented footprint, real heights; builds on #7 GPU, #5 recovery):
+As of 2026-12-19 (#11 PR: demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+- #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
+  ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
+  (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
 - #9: tipped cylinder caught at every yaw (0/30/45/60/90 deg: 20/20, was 5/20), 0 false successes;
   restack 20/20 (planned height 0.052 m vs true 0.050 m); recovery tip 0 false "done" (tipped
   cylinders end `failed`); recovery drop 40/40, nudge 40/40, move 39/40 (seeds 0-9), 0 false "done".
