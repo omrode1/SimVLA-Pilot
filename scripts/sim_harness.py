@@ -7,7 +7,6 @@ Usage:
 """
 
 import argparse
-import inspect
 import json
 import os
 import sys
@@ -27,6 +26,7 @@ for pkg in ('vla_simulation', 'vla_brain', 'vla_perception'):
 
 from vla_brain.plan_executor import PlanExecutor  # noqa: E402
 from vla_brain.planner_node import CONTROL_DT, PlannerNode  # noqa: E402
+from vla_brain.vlm_planner import keyword_replan, OllamaPlanner  # noqa: E402
 from vla_perception.perception_node import (  # noqa: E402
     COLOR_RANGES, detect_objects, mask_centroid)
 from vla_simulation.scene import (  # noqa: E402
@@ -486,58 +486,24 @@ class SimSession:
         }
 
 
-def keyword_replan(executor: PlanExecutor, detections: dict) -> list[dict]:
-    """Re-issue remaining steps whose object and target are visible in detections."""
-    visible = set(detections.keys())
-    return [
-        dict(step)
-        for step in executor.remaining_steps
-        if step.get('object') in visible and step.get('target') in visible
-    ]
+OLLAMA = OllamaPlanner()
 
 
 def _call_vlm_replan(planner, executor: PlanExecutor, detections: dict, image_jpeg) -> list[dict]:
-    """Call OllamaPlanner.replan() adapting to its parameter signature."""
-    last = executor.history[-1] if executor.history else None
-    candidates = {
-        'command': executor.command,
-        'detections': detections,
-        'completed': executor.completed_steps,
-        'completed_steps': executor.completed_steps,
-        'remaining': executor.remaining_steps,
-        'remaining_steps': executor.remaining_steps,
-        'history': executor.history,
-        'failure': last,
-        'reason_code': last.reason_code if last else None,
-        'reason': last.reason if last else None,
-        'image': image_jpeg,
-        'image_jpeg': image_jpeg,
-    }
-    sig = inspect.signature(planner.replan)
-    kwargs = {k: v for k, v in candidates.items() if k in sig.parameters}
-    res = planner.replan(**kwargs)
-    if hasattr(res, 'feasible'):
-        return list(res.steps) if res.feasible else []
-    return list(res or [])
+    """Ask OllamaPlanner.replan() for the remaining steps ([] when it finds none)."""
+    last = executor.history[-1]
+    res = planner.replan(executor.command, executor.history, last.step, last.reason_code,
+                         last.reason, detections, image_jpeg)
+    return list(res.steps) if res.feasible else []
 
 
 def build_replanner(mode: str):
     """Return (effective_mode, replan_fn(executor, detections, image_jpeg) -> list[dict])."""
+    def keyword(ex, dets, _img):
+        return keyword_replan(ex, dets) or []
     if mode == 'vlm':
-        try:
-            from vla_brain.vlm_planner import OllamaPlanner
-        except ImportError as e:
-            print(f'VLM replanner unavailable ({e}); falling back to keyword replanner.')
-            return 'keyword', lambda ex, dets, _img: keyword_replan(ex, dets)
-        if not hasattr(OllamaPlanner, 'replan'):
-            print(
-                'OllamaPlanner.replan is not available; '
-                'falling back to keyword replanner.'
-            )
-            return 'keyword', lambda ex, dets, _img: keyword_replan(ex, dets)
-        planner = OllamaPlanner()
-        return 'vlm', lambda ex, dets, img: _call_vlm_replan(planner, ex, dets, img)
-    return 'keyword', lambda ex, dets, _img: keyword_replan(ex, dets)
+        return 'vlm', lambda ex, dets, img: _call_vlm_replan(OLLAMA, ex, dets, img)
+    return 'keyword', keyword
 
 
 def run_recovery_episode(

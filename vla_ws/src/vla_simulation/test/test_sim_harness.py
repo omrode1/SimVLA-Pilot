@@ -25,46 +25,63 @@ def test_parse_seeds():
     assert sim_harness.parse_seeds('0-1, 4, 6-7') == [0, 1, 4, 6, 7]
 
 
-def test_keyword_replan_filters_by_visibility():
-    steps = [
-        {'action': 'pick_and_place', 'object': 'red_cube', 'target': 'blue_platform'},
-        {'action': 'pick_and_place', 'object': 'green_cube', 'target': 'red_cube'},
-    ]
-    ex = PlanExecutor('stack cubes', steps)
+STACK = [
+    {'action': 'pick_and_place', 'object': 'red_cube', 'target': 'blue_platform'},
+    {'action': 'pick_and_place', 'object': 'green_cube', 'target': 'red_cube'},
+]
+ALL_VISIBLE = {'red_cube': {}, 'green_cube': {}, 'blue_platform': {}}
+
+
+def test_keyword_replanner_reissues_remaining_steps():
+    _, fn = sim_harness.build_replanner('keyword')
+    ex = PlanExecutor('stack cubes', STACK)
+    ex.start()
     ex.on_result('success')
-    assert ex.remaining_steps == [steps[1]]
-
-    # Both green_cube and red_cube visible -> step re-issued.
-    dets = {'green_cube': {}, 'red_cube': {}, 'blue_platform': {}}
-    assert sim_harness.keyword_replan(ex, dets) == [steps[1]]
-
-    # red_cube missing -> cannot re-issue green_cube -> red_cube.
-    assert sim_harness.keyword_replan(ex, {'green_cube': {}, 'blue_platform': {}}) == []
+    assert ex.on_result('failure', 'not_found').kind == 'replan'  # scene changed: no retry
+    assert fn(ex, ALL_VISIBLE, None) == [STACK[1]]
+    # red_cube (the target) gone -> the remaining step cannot run -> give up.
+    assert fn(ex, {'green_cube': {}, 'blue_platform': {}}, None) == []
 
 
-def test_vlm_replanner_falls_back_when_replan_missing(capsys):
-    assert not hasattr(OllamaPlanner, 'replan')
-    name, fn = sim_harness.build_replanner('vlm')
-    out = capsys.readouterr().out
-    assert name == 'keyword'
-    assert 'fallback' in out.lower() or 'falling back' in out.lower()
+def test_keyword_replanner_is_all_or_nothing():
+    # Step 1 feasible, step 2's object gone: a partial re-issue would end in a
+    # false 'done', so the harness replanner must return no plan.
+    _, fn = sim_harness.build_replanner('keyword')
+    ex = PlanExecutor('stack cubes', STACK)
+    ex.start()
+    ex.on_result('failure', 'not_found')
+    assert fn(ex, {'red_cube': {}, 'blue_platform': {}}, None) == []
+    assert fn(ex, ALL_VISIBLE, None) == STACK
 
-    step = {'action': 'pick_and_place', 'object': 'red_cube', 'target': 'blue_platform'}
-    ex = PlanExecutor('put red cube on platform', [step])
-    assert fn(ex, {'red_cube': {}, 'blue_platform': {}}, None) == [step]
 
+def test_vlm_replanner_passes_failure_to_replan(monkeypatch):
+    expected = [STACK[1]]
+    calls = []
 
-def test_vlm_replanner_calls_replan_when_present(monkeypatch):
-    expected = [{'action': 'pick_and_place', 'object': 'green_cube', 'target': 'blue_platform'}]
-
-    def fake_replan(self, command, detections, completed=None, remaining=None):
+    def fake_replan(self, command, history, failed_step, reason_code, reason,
+                    detections, image_jpeg=None):
+        calls.append((command, failed_step, reason_code, reason, image_jpeg))
         return Plan(feasible=True, steps=expected, reply='ok')
 
-    monkeypatch.setattr(OllamaPlanner, 'replan', fake_replan, raising=False)
+    monkeypatch.setattr(OllamaPlanner, 'replan', fake_replan)
     name, fn = sim_harness.build_replanner('vlm')
     assert name == 'vlm'
-    ex = PlanExecutor('put green cube on platform', expected)
-    assert fn(ex, {'green_cube': {}, 'blue_platform': {}}, b'jpeg') == expected
+    ex = PlanExecutor('stack cubes', STACK)
+    ex.start()
+    ex.on_result('success')
+    ex.on_result('failure', 'fell_over', 'tipped')
+    assert fn(ex, ALL_VISIBLE, b'jpeg') == expected
+    assert calls == [('stack cubes', STACK[1], 'fell_over', 'tipped', b'jpeg')]
+
+
+def test_vlm_replanner_infeasible_returns_empty(monkeypatch):
+    monkeypatch.setattr(OllamaPlanner, 'replan',
+                        lambda self, *a, **k: Plan(feasible=False, steps=[], reply='no'))
+    _, fn = sim_harness.build_replanner('vlm')
+    ex = PlanExecutor('stack cubes', STACK)
+    ex.start()
+    ex.on_result('failure', 'not_found')
+    assert fn(ex, ALL_VISIBLE, None) == []
 
 
 def test_summarize_episodes_single_and_recovery(capsys):
