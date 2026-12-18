@@ -25,7 +25,8 @@ setup(
     entry_points={
         'console_scripts': [
             'llm_node = vla_brain.llm_node:main',
-            'planner_node = vla_brain.planner_node:main'
+            'planner_node = vla_brain.planner_node:main',
+            'vlm_planner_node = vla_brain.vlm_planner_node:main',
         ],
     },
 )
