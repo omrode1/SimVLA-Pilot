@@ -10,6 +10,7 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float64MultiArray, String
+from vla_perception import camera_model
 
 HOME_JOINTS = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]
 EE_LINK = 11  # panda_grasptarget in pybullet_data's panda.urdf
@@ -20,19 +21,25 @@ GRIPPER_OPEN = 0.04
 GRIPPER_CLOSED = 0.0
 
 HOVER_Z = 0.25
-# Grasp target height (m). The fingertips reach ~7 mm below the grasp target, so this keeps
-# them off the floor (floor contact pins them open) and closes them around the object's middle.
-PICK_Z = 0.02
-PLACE_CLEARANCE = 0.04   # grasp target height above the target surface (m)
+# Grasp target depth below the object's top surface (m). The fingertips reach ~7 mm below the
+# grasp target, so for a 5 cm cube (grasp target z = 0.02) this keeps them off the floor (floor
+# contact pins them open) and closes them around the object's middle.
+GRASP_DEPTH = 0.03
+# Gap between the held object's bottom and the target's top surface at release (m).
+PLACE_CLEARANCE = 0.01
 HOME_POS = [0.5, 0.0, 0.5]
-OBJECT_PLANE_Z = 0.025   # height of object centres, used for the ray-plane fallback
+OBJECT_PLANE_Z = 0.025   # height of object centres, used for the 2D (pixel-only) fallback
+DEFAULT_OBJECT_HEIGHT = 0.05  # object height assumed when only 2D detections are available
 
 CONTROL_DT = 0.02         # 50 Hz control loop
 MAX_JOINT_SPEED = 0.8     # rad/s, rate limit on arm commands
 REACHED_TOL = 0.03        # rad, max joint error to count a motion as done
 LOCATE_TIMEOUT = 10.0     # s
 VERIFY_TIMEOUT = 5.0      # s
-VERIFY_PX_THRESHOLD = 100.0
+VERIFY_PX_THRESHOLD = 100.0  # only for the 2D fallback when no 3D positions are available
+VERIFY_XY_MARGIN = 0.005     # m, inset from the target's half extent
+VERIFY_MIN_XY_TOL = 0.01     # m, floor of the per-axis xy tolerance
+VERIFY_Z_TOL = 0.015         # m, allowed error of the object's top height
 EMA_ALPHA = 0.2
 
 GRASP_EMPTY_WIDTH = 0.003  # per finger (m): closed further than this means nothing held
@@ -59,6 +66,94 @@ STATES = {
 }
 
 
+def parse_detections(raw):
+    """
+    Normalise a /perception/detections message to {label: detection}.
+
+    A detection is {'pixel': [u, v] | None, 'position': [x, y, top_z] | None,
+    'top_z': float | None, 'extent': [dx, dy] | None}. New-format entries
+    ({"pixel", "position", ...}) whose position is null are dropped (pixel-only
+    frames happen); old-format [u, v] entries are kept as pixel-only detections.
+    """
+    out = {}
+    for label, entry in raw.items():
+        if isinstance(entry, dict):
+            pos = entry.get('position')
+            if pos is None or len(pos) < 3:
+                continue
+            pos = [float(c) for c in pos[:3]]
+            top_z = entry.get('top_z')
+            extent = entry.get('extent')
+            pixel = entry.get('pixel')
+            out[label] = {
+                'pixel': [float(c) for c in pixel[:2]] if pixel is not None else None,
+                'position': pos,
+                'top_z': float(top_z) if top_z is not None else pos[2],
+                'extent': [float(c) for c in extent[:2]] if extent is not None else None,
+            }
+        elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            out[label] = {'pixel': [float(entry[0]), float(entry[1])], 'position': None,
+                          'top_z': None, 'extent': None}
+    return out
+
+
+def _ema(prev, new):
+    if new is None:
+        return prev
+    if prev is None:
+        return list(new)
+    return [a + EMA_ALPHA * (b - a) for a, b in zip(prev, new)]
+
+
+def smooth_detection(prev, det):
+    """EMA-smooth a detection against the previous smoothed one (per field)."""
+    if prev is None:
+        return {k: (list(v) if isinstance(v, list) else v) for k, v in det.items()}
+    out = {
+        'pixel': _ema(prev['pixel'], det['pixel']),
+        'position': _ema(prev['position'], det['position']),
+        'extent': _ema(prev['extent'], det['extent']),
+    }
+    top = _ema(None if prev['top_z'] is None else [prev['top_z']],
+               None if det['top_z'] is None else [det['top_z']])
+    out['top_z'] = top[0] if top is not None else None
+    return out
+
+
+def grasp_z(object_top_z):
+    """Grasp-target height for an object whose top surface is at object_top_z."""
+    return object_top_z - GRASP_DEPTH
+
+
+def place_z(target_top_z, object_height):
+    """Grasp-target height that leaves the held object PLACE_CLEARANCE above the target."""
+    return target_top_z + object_height - GRASP_DEPTH + PLACE_CLEARANCE
+
+
+def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height):
+    """
+    3D placement check.
+
+    Success iff the object's xy is within the target's extent (per axis, inset by
+    VERIFY_XY_MARGIN, at least VERIFY_MIN_XY_TOL) and its top is at
+    target top + object height (within VERIFY_Z_TOL).
+    Returns (result, reason, placement_error_m), placement error being the xy distance.
+    """
+    dx = obj_pos[0] - target_pos[0]
+    dy = obj_pos[1] - target_pos[1]
+    err = float(np.hypot(dx, dy))
+    if target_extent is not None:
+        tol = [max(e / 2.0 - VERIFY_XY_MARGIN, VERIFY_MIN_XY_TOL) for e in target_extent[:2]]
+    else:
+        tol = [VERIFY_MIN_XY_TOL, VERIFY_MIN_XY_TOL]
+    if abs(dx) > tol[0] or abs(dy) > tol[1]:
+        return 'failure', f'object not on target (xy off by {err * 100:.1f} cm)', err
+    dz = obj_top_z - (target_pos[2] + object_height)
+    if abs(dz) > VERIFY_Z_TOL:
+        return 'failure', f'object at wrong height (dz {dz * 100:.1f} cm)', err
+    return 'success', 'object on target', err
+
+
 class PlannerNode(Node):
 
     def __init__(self):
@@ -79,8 +174,10 @@ class PlannerNode(Node):
         self.state = 'IDLE'
         self.state_start = self.now()
         self.current_task = None
-        self.object_pos = None
-        self.target_pos = None
+        self.object_pos = None   # grasp target [x, y, z]
+        self.target_pos = None   # target top-surface centre [x, y, top_z]
+        self.object_height = DEFAULT_OBJECT_HEIGHT
+        self.target_info = None  # {'source': '3d'|'2d', 'extent', 'pixel'} stored at LOCATING
         self.current_joints = None
         self.detect_ema = {}
         self.depth_image = None
@@ -96,21 +193,8 @@ class PlannerNode(Node):
         for i, q in enumerate(HOME_JOINTS):
             p.resetJointState(self.robot_id, i, q, physicsClientId=self.ik_client)
 
-        # Camera model (must match simulation_node).
-        self.cam_width = 640
-        self.cam_height = 480
-        view_matrix = p.computeViewMatrixFromYawPitchRoll(
-            cameraTargetPosition=[0.5, 0, 0], distance=1.0,
-            yaw=90, pitch=-40, roll=0, upAxisIndex=2)
-        proj_matrix = p.computeProjectionMatrixFOV(
-            fov=60, aspect=self.cam_width / self.cam_height, nearVal=0.1, farVal=100.0)
-        vm = np.array(view_matrix).reshape(4, 4).T
-        pm = np.array(proj_matrix).reshape(4, 4).T
-        self.inv_viewproj = np.linalg.inv(pm @ vm)
-        inv_view = np.linalg.inv(vm)
-        self.cam_pos = inv_view[:3, 3]
-        # OpenGL cameras look down their -z axis.
-        self.cam_forward = -inv_view[:3, 2] / np.linalg.norm(inv_view[:3, 2])
+        # Camera geometry is shared with the simulator and perception via camera_model.
+        self.cam_pos = camera_model.camera_position()
 
         self.timer = self.create_timer(CONTROL_DT, self.control_loop)
         self.get_logger().info('Planner Node Ready.')
@@ -128,21 +212,29 @@ class PlannerNode(Node):
             self.detect_ema = {}  # judge the final scene, not lagged averages
         self.publish_status()
 
-    def publish_status(self, result=None):
+    def publish_status(self, result=None, reason=None, placement_error_m=None):
         status = {'state': self.state}
         if self.current_task:
             status['task'] = self.current_task
         if result is not None:
             status['result'] = result
+        if reason is not None:
+            status['reason'] = reason
+        if placement_error_m is not None:
+            status['placement_error_m'] = placement_error_m
         self.status_pub.publish(String(data=json.dumps(status)))
 
-    def finish(self, result, message):
+    def finish(self, result, message, reason=None, placement_error_m=None):
+        if reason is not None:
+            message = f'{message} ({reason})'
+        if placement_error_m is not None:
+            message = f'{message} [placement error {placement_error_m * 100:.1f} cm]'
         if result == 'success':
             self.get_logger().info(message)
         else:
             self.get_logger().warn(message)
         self.state = 'IDLE'
-        self.publish_status(result)
+        self.publish_status(result, reason, placement_error_m)
         self.current_task = None
 
     # -------------------------------------------------------------- callbacks
@@ -166,6 +258,8 @@ class PlannerNode(Node):
         self.current_task = task
         self.object_pos = None
         self.target_pos = None
+        self.object_height = DEFAULT_OBJECT_HEIGHT
+        self.target_info = None
         self.detect_ema = {}
         self.prev_cmd = None  # re-seed the command ramp from the measured joints
         self.set_state('LOCATING')
@@ -185,20 +279,18 @@ class PlannerNode(Node):
 
     def perception_callback(self, msg):
         try:
-            detections = json.loads(msg.data)
+            raw = json.loads(msg.data)
         except json.JSONDecodeError as e:
             self.get_logger().error(f'Perception parse error: {e}')
             return
+        if not isinstance(raw, dict):
+            self.get_logger().error('Perception message is not a JSON object.')
+            return
 
-        # Smooth pixel detections (EMA) to reduce jitter.
-        for name, pix in detections.items():
-            prev = self.detect_ema.get(name)
-            if prev is None:
-                self.detect_ema[name] = [float(pix[0]), float(pix[1])]
-            else:
-                self.detect_ema[name] = [prev[0] + EMA_ALPHA * (pix[0] - prev[0]),
-                                         prev[1] + EMA_ALPHA * (pix[1] - prev[1])]
-        detections = {k: v for k, v in self.detect_ema.items() if k in detections}
+        detections = parse_detections(raw)
+        for name, det in detections.items():
+            self.detect_ema[name] = smooth_detection(self.detect_ema.get(name), det)
+        detections = {k: self.detect_ema[k] for k in detections}
 
         if self.state == 'LOCATING' and self.current_task:
             self.locate(detections)
@@ -209,37 +301,64 @@ class PlannerNode(Node):
         obj_name = self.current_task['object']
         tgt_name = self.current_task['target']
 
-        if obj_name in detections:
-            u, v = detections[obj_name]
-            obj_world = self.pixel_to_world(u, v, plane_z=OBJECT_PLANE_Z)
-            if obj_world:
-                self.object_pos = [obj_world[0], obj_world[1], PICK_Z]
+        obj = detections.get(obj_name)
+        if obj is not None:
+            if obj['position'] is not None:
+                # Assumption: objects are picked from the floor (z = 0), so the object's
+                # height equals its top_z.
+                height = obj['top_z']
+                xy = obj['position'][:2]
+            else:
+                world = self.pixel_to_world(*obj['pixel'], plane_z=OBJECT_PLANE_Z)
+                height = DEFAULT_OBJECT_HEIGHT
+                xy = world[:2] if world else None
+            if xy is not None:
+                self.object_height = height
+                self.object_pos = [xy[0], xy[1], grasp_z(height)]
 
-        if tgt_name in detections:
-            u, v = detections[tgt_name]
-            depth_m = self.get_depth_at(u, v, k=2)
-            tgt_world = self.pixel_to_world(u, v, plane_z=0.04, depth_m=depth_m)
-            if tgt_world:
-                self.target_pos = tgt_world
+        tgt = detections.get(tgt_name)
+        if tgt is not None:
+            if tgt['position'] is not None:
+                self.target_pos = list(tgt['position'][:2]) + [tgt['top_z']]
+                self.target_info = {'source': '3d', 'extent': tgt['extent'],
+                                    'pixel': tgt['pixel']}
+            else:
+                u, v = tgt['pixel']
+                depth_m = self.get_depth_at(u, v, k=2)
+                world = self.pixel_to_world(u, v, plane_z=0.04, depth_m=depth_m)
+                if world:
+                    self.target_pos = world
+                    self.target_info = {'source': '2d', 'extent': None, 'pixel': [u, v]}
 
         if self.object_pos and self.target_pos:
             self.get_logger().info(
-                f'Located {obj_name} at {np.round(self.object_pos, 3).tolist()}, '
-                f'{tgt_name} at {np.round(self.target_pos, 3).tolist()}')
+                f'Located {obj_name} (height {self.object_height:.3f}) grasp at '
+                f'{np.round(self.object_pos, 3).tolist()}, {tgt_name} top at '
+                f'{np.round(self.target_pos, 3).tolist()} ({self.target_info["source"]})')
             self.set_state('MOVING_TO_PICK')
 
     def verify(self, detections):
-        obj_name = self.current_task['object']
-        tgt_name = self.current_task['target']
-        if obj_name not in detections or tgt_name not in detections:
+        obj = detections.get(self.current_task['object'])
+        if obj is None:
+            return  # keep waiting; the control loop fails after VERIFY_TIMEOUT
+        info = self.target_info or {}
+        # The target pose comes from LOCATING: a stacked object hides its target's top.
+        if obj['position'] is not None and info.get('source') == '3d':
+            result, reason, err = check_placement(
+                obj['position'], obj['top_z'], self.target_pos,
+                info.get('extent'), self.object_height)
+            self.finish(result, f'{result.upper()}: placement check', reason, err)
             return
-        dist = float(np.linalg.norm(
-            np.array(detections[obj_name]) - np.array(detections[tgt_name])))
-        self.get_logger().info(f'Verification distance: {dist:.1f} px')
+        # 2D fallback: no 3D position for the object or the target.
+        if obj['pixel'] is None or info.get('pixel') is None:
+            return
+        dist = float(np.linalg.norm(np.array(obj['pixel']) - np.array(info['pixel'])))
+        self.get_logger().info(f'2D verification distance: {dist:.1f} px')
         if dist < VERIFY_PX_THRESHOLD:
-            self.finish('success', 'SUCCESS: Object placed on target!')
+            self.finish('success', 'SUCCESS: placement check', 'verified in 2D only')
         else:
-            self.finish('failure', 'FAILURE: Object not on target.')
+            self.finish('failure', 'FAILURE: placement check',
+                        f'object not on target ({dist:.0f} px off, 2D only)')
 
     # --------------------------------------------------------------- geometry
 
@@ -260,29 +379,16 @@ class PlannerNode(Node):
         With depth_m (camera z-depth in metres) the point is placed along the
         pixel ray at that depth; otherwise the ray is intersected with z = plane_z.
         """
-        ndc_x = (2.0 * u) / self.cam_width - 1.0
-        ndc_y = 1.0 - (2.0 * v) / self.cam_height
-        near_world = self.inv_viewproj @ np.array([ndc_x, ndc_y, -1.0, 1.0])
-        far_world = self.inv_viewproj @ np.array([ndc_x, ndc_y, 1.0, 1.0])
-        near_world /= near_world[3]
-        far_world /= far_world[3]
-        ray_dir = far_world[:3] - near_world[:3]
-        norm = np.linalg.norm(ray_dir)
-        if norm < 1e-8:
-            return None
-        ray_dir /= norm
-
         if depth_m is not None and depth_m > 0:
-            # Depth is measured along the optical axis, not along the ray.
-            cos_angle = float(np.dot(ray_dir, self.cam_forward))
-            if cos_angle > 1e-6:
-                point = self.cam_pos + ray_dir * (depth_m / cos_angle)
-                return [float(x) for x in point]
-
+            return [float(x) for x in camera_model.backproject([u], [v], [depth_m])[0]]
+        ray_dir = camera_model.backproject([u], [v], [1.0])[0] - self.cam_pos
+        ray_dir /= np.linalg.norm(ray_dir)
         if abs(ray_dir[2]) < 1e-6:
             return None
-        t = (plane_z - near_world[2]) / ray_dir[2]
-        point = near_world[:3] + t * ray_dir
+        t = (plane_z - self.cam_pos[2]) / ray_dir[2]
+        if t <= 0:
+            return None
+        point = self.cam_pos + t * ray_dir
         return [float(point[0]), float(point[1]), float(plane_z)]
 
     def calculate_ik(self, target_pos):
@@ -307,7 +413,7 @@ class PlannerNode(Node):
             return [self.target_pos[0], self.target_pos[1], HOVER_Z]
         if key == 'place':
             return [self.target_pos[0], self.target_pos[1],
-                    self.target_pos[2] + PLACE_CLEARANCE]
+                    place_z(self.target_pos[2], self.object_height)]
         return list(HOME_POS)
 
     # ---------------------------------------------------------------- control
@@ -321,7 +427,7 @@ class PlannerNode(Node):
             return
         if self.state == 'VERIFYING':
             if elapsed > VERIFY_TIMEOUT:
-                self.finish('failure', 'Could not see object/target to verify.')
+                self.finish('failure', 'FAILURE: placement check', 'object not visible')
             return
         if self.state not in STATES:
             return

@@ -7,6 +7,9 @@ import pytest
 
 # Allow `import vla_brain.*` straight from the source tree, without a colcon build.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+# vla_perception (camera_model) is a sibling package in the same source tree.
+sys.path.insert(0, os.path.abspath(
+    os.path.join(os.path.dirname(__file__), '..', '..', 'vla_perception')))
 
 
 @pytest.fixture(scope='session')
