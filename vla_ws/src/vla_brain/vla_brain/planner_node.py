@@ -347,6 +347,10 @@ class PlannerNode(Node):
         self.target_pos = None   # target top-surface centre [x, y, top_z]
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None  # [dx, dy] top-surface extent stored at LOCATING
+        self.reference_extent = None  # first-seen extent of the object (fallen-object check)
+        # label -> first top-surface extent seen in this session. Objects start upright, so this
+        # is the upright footprint; a retry must not take an already-fallen object as reference.
+        self.first_extents = {}
         self.pick_yaw = 0.0
         self.target_info = None  # {'source': '3d'|'2d', 'extent', 'pixel'} stored at LOCATING
         self.current_joints = None
@@ -440,6 +444,7 @@ class PlannerNode(Node):
         self.target_pos = None
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None
+        self.reference_extent = None
         self.pick_yaw = 0.0
         self.target_info = None
         self.detect_ema = {}
@@ -502,6 +507,9 @@ class PlannerNode(Node):
             if xy is not None:
                 self.object_height = height
                 self.object_extent = extent
+                if extent is not None:
+                    self.first_extents.setdefault(obj_name, extent)
+                self.reference_extent = self.first_extents.get(obj_name, extent)
                 self.object_pos = [xy[0], xy[1], grasp_z(height)]
 
         tgt = detections.get(tgt_name)
@@ -543,7 +551,7 @@ class PlannerNode(Node):
             result, reason, err, code = check_placement_with_code(
                 obj['position'], obj['top_z'], self.target_pos,
                 info.get('extent'), self.object_height,
-                obj_extent=obj.get('extent'), expected_extent=self.object_extent)
+                obj_extent=obj.get('extent'), expected_extent=self.reference_extent)
             self.finish(result, f'{result.upper()}: placement check', reason, err,
                         reason_code=code)
             return

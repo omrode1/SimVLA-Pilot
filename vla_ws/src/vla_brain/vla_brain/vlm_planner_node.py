@@ -282,13 +282,18 @@ class VLMPlannerNode(Node):
                 return
             decision = executor.apply_replan(new_steps)
             hist = format_history(executor.history) if decision.kind == 'failed' else None
+            queued = list(executor.remaining_steps)
+            appended = list(executor.appended_steps)
 
         if decision.kind == 'failed':
             msg = f'{decision.message} {reply}'.strip() if reply else decision.message
             self.end('failed', msg, history=hist)
             return
 
-        replan_obj = Plan(True, list(new_steps), reply, source)
+        if appended:
+            self.get_logger().warn(f'Replan left out {appended}; appended them.')
+            reply = f'{reply} (kept the remaining requested steps)'.strip()
+        replan_obj = Plan(True, queued, reply, source)
         self.respond('accepted', reply, replan_obj)
         self.send_step(decision.step)
 

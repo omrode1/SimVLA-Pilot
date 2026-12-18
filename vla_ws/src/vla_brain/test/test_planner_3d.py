@@ -41,6 +41,8 @@ def node(planner, monkeypatch):
     planner.target_pos = None
     planner.object_height = DEFAULT_OBJECT_HEIGHT
     planner.object_extent = None
+    planner.reference_extent = None
+    planner.first_extents = {}
     planner.pick_yaw = 0.0
     planner.target_info = None
     planner.current_joints = None
@@ -283,6 +285,24 @@ def test_verify_lying_cylinder_fails(node):
     assert node.state == 'IDLE'
     assert status['result'] == 'failure'
     assert status['reason'] == 'object fell over (top surface changed shape)'
+
+
+def test_retry_of_already_fallen_object_still_fails(node):
+    # First attempt sees the cylinder upright, then knocks it over. The retry
+    # locates it lying down; placing it lying must still fail the check.
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {'yellow_cylinder': det3d(0.49, -0.25, CUBE, extent=(0.042, 0.042)),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.finish('failure', 'Grasp failed', reason_code='grasp_empty')
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {'yellow_cylinder': det3d(0.47, -0.22, CUBE, extent=(0.048, 0.026)),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.set_state('VERIFYING')
+    send(node, {'yellow_cylinder': det3d(0.505, 0.295, PLATFORM_TOP + CUBE,
+                                         extent=(0.048, 0.026))})
+    status = last_status(node)
+    assert status['result'] == 'failure'
+    assert status['reason_code'] == 'fell_over'
 
 
 def test_verify_cube_rotated_90_passes(node):

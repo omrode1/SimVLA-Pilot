@@ -73,6 +73,7 @@ class PlanExecutor:
     retries: int = 0          # retries used on the current step
     replans: int = 0
     pending_replan: bool = False
+    appended_steps: list = field(default_factory=list)  # added by the last replan
 
     def __post_init__(self):
         self.steps = list(self.steps)
@@ -140,7 +141,15 @@ class PlanExecutor:
         if not new_steps:
             return self._fail(last.step if last else None, last.reason_code if last else None,
                               last.reason if last else None, 'the replanner found no plan')
-        self.steps = self.steps[:self.index] + list(new_steps)
+        new_steps = list(new_steps)
+        # Completeness: the replanner may fix or reorder the rest of the task but not drop
+        # part of it. A remaining step it left out is appended, so 'done' still means the
+        # whole original task ran (a replan that only redid the failed step gave false 'done').
+        planned = {(s.get('object'), s.get('target')) for s in new_steps}
+        missing = [s for s in self.remaining_steps
+                   if (s.get('object'), s.get('target')) not in planned]
+        self.appended_steps = missing
+        self.steps = self.steps[:self.index] + new_steps + missing
         self.retries = 0
         return self._send_current()
 

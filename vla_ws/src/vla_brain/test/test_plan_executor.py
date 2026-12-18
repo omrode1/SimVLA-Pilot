@@ -89,11 +89,14 @@ def test_success_after_replan():
     assert ex.on_result('success').kind == 'send'
     assert ex.on_result('failure', 'fell_over', 'tipped').kind == 'replan'
 
+    # A replan that swaps the target (green on the platform instead of on red)
+    # must not replace the requested step: green -> red is still appended.
     s2_new = step('green_cube', 'blue_platform')
     d = ex.apply_replan([s2_new])
     assert d.kind == 'send' and d.step == s2_new
-    assert ex.steps == [s1, s2_new]
+    assert ex.steps == [s1, s2_new, s2]
     assert ex.completed_steps == [s1]
+    assert ex.on_result('success').step == s2
     assert ex.on_result('success').kind == 'done'
 
 
@@ -136,3 +139,29 @@ def test_failure_loop_always_terminates_within_budget(code):
     assert len(ex.history) <= ex.max_total_steps
     assert ex.replans <= MAX_REPLANS
     assert ex.retries <= MAX_RETRIES_PER_STEP
+
+
+def test_replan_that_drops_a_remaining_step_gets_it_appended():
+    # Seen with qwen2.5vl:3b: step 1 failed and the replan only redid step 1;
+    # without the guard the executor reported 'done' with no stack built.
+    s1 = {'action': 'pick_and_place', 'object': 'red_cube', 'target': 'blue_platform'}
+    s2 = {'action': 'pick_and_place', 'object': 'green_cube', 'target': 'red_cube'}
+    ex = PlanExecutor('stack', [s1, s2], max_retries_per_step=0)
+    ex.start()
+    assert ex.on_result('failure', 'grasp_empty').kind == 'replan'
+    d = ex.apply_replan([s1])
+    assert d.kind == 'send' and d.step == s1
+    assert ex.appended_steps == [s2]
+    assert ex.on_result('success').step == s2
+    assert ex.on_result('success').kind == 'done'
+
+
+def test_replan_may_reorder_without_appending():
+    s1 = {'action': 'pick_and_place', 'object': 'red_cube', 'target': 'blue_platform'}
+    s2 = {'action': 'pick_and_place', 'object': 'green_cube', 'target': 'blue_platform'}
+    ex = PlanExecutor('both', [s1, s2], max_retries_per_step=0)
+    ex.start()
+    ex.on_result('failure', 'not_found')
+    ex.apply_replan([s2, s1])
+    assert ex.appended_steps == []
+    assert ex.remaining_steps == [s2, s1]

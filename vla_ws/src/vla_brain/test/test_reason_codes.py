@@ -54,6 +54,8 @@ def node(planner, monkeypatch):
     planner.target_pos = None
     planner.object_height = DEFAULT_OBJECT_HEIGHT
     planner.object_extent = None
+    planner.reference_extent = None
+    planner.first_extents = {}
     planner.pick_yaw = 0.0
     planner.target_info = None
     planner.current_joints = None

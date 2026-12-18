@@ -24,7 +24,7 @@ for pkg in ('vla_simulation', 'vla_brain', 'vla_perception'):
     if pkg_dir not in sys.path:
         sys.path.insert(0, pkg_dir)
 
-from vla_brain.plan_executor import PlanExecutor  # noqa: E402
+from vla_brain.plan_executor import MAX_RETRIES_PER_STEP, PlanExecutor  # noqa: E402
 from vla_brain.planner_node import CONTROL_DT, PlannerNode  # noqa: E402
 from vla_brain.vlm_planner import keyword_replan, OllamaPlanner  # noqa: E402
 from vla_perception.perception_node import (  # noqa: E402
@@ -514,11 +514,12 @@ def run_recovery_episode(
     inject_mode: str,
     replanner_name: str,
     replan_fn,
+    max_retries: int = MAX_RETRIES_PER_STEP,
 ) -> dict:
     """Run one recovery episode driven by PlanExecutor with failure injection."""
     layout = DEFAULT_LAYOUT if layout_mode == 'default' else random_layout(seed)
     session = SimSession(layout, inject_mode=inject_mode, inject_seed=seed)
-    executor = PlanExecutor(command, steps)
+    executor = PlanExecutor(command, steps, max_retries_per_step=max_retries)
     step_records = []
     retries_used = 0
     try:
@@ -862,6 +863,12 @@ def main(argv: list[str] | None = None) -> int:
         help='Replanner to call when PlanExecutor requests replan.',
     )
     parser.add_argument(
+        '--max-retries',
+        type=int,
+        default=MAX_RETRIES_PER_STEP,
+        help='Same-step retries before replanning (0 = every failure goes to the replanner).',
+    )
+    parser.add_argument(
         '--out',
         default=None,
         help='Optional JSON path to write detailed results.',
@@ -898,7 +905,8 @@ def main(argv: list[str] | None = None) -> int:
                 for inj in inject_modes:
                     for cmd, steps in _recovery_tasks():
                         episodes.append(run_recovery_episode(
-                            args.layout, seed, steps, cmd, inj, replanner_name, replan_fn))
+                            args.layout, seed, steps, cmd, inj, replanner_name, replan_fn,
+                            args.max_retries))
     finally:
         if rclpy.ok():
             rclpy.shutdown()
