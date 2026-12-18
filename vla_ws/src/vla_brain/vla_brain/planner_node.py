@@ -10,6 +10,7 @@ import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float64MultiArray, String
+from vla_brain.plan_executor import REASON_CODES
 from vla_perception import camera_model
 
 HOME_JOINTS = [0.0, -0.785, 0.0, -2.356, 0.0, 1.571, 0.785]
@@ -268,16 +269,13 @@ def choose_pick_yaw(obj_xy, obj_name, detections, depth_image=None,
     return best_yaw
 
 
-def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height,
-                    obj_extent=None, expected_extent=None):
+def check_placement_with_code(obj_pos, obj_top_z, target_pos, target_extent, object_height,
+                              obj_extent=None, expected_extent=None):
     """
-    3D placement check.
+    3D placement check returning a failure reason_code alongside the human reason.
 
-    Success iff the object's xy is within the target's extent (per axis, inset by
-    VERIFY_XY_MARGIN, at least VERIFY_MIN_XY_TOL), its top is at
-    target top + object height (within VERIFY_Z_TOL), and (when both extents are
-    available) its top-surface footprint matches what was seen at LOCATING.
-    Returns (result, reason, placement_error_m), placement error being the xy distance.
+    Returns (result, reason, placement_error_m, reason_code), where reason_code
+    is None on success or one of ('off_target', 'wrong_height', 'fell_over').
     """
     dx = obj_pos[0] - target_pos[0]
     dy = obj_pos[1] - target_pos[1]
@@ -287,10 +285,10 @@ def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height
     else:
         tol = [VERIFY_MIN_XY_TOL, VERIFY_MIN_XY_TOL]
     if abs(dx) > tol[0] or abs(dy) > tol[1]:
-        return 'failure', f'object not on target (xy off by {err * 100:.1f} cm)', err
+        return 'failure', f'object not on target (xy off by {err * 100:.1f} cm)', err, 'off_target'
     dz = obj_top_z - (target_pos[2] + object_height)
     if abs(dz) > VERIFY_Z_TOL:
-        return 'failure', f'object at wrong height (dz {dz * 100:.1f} cm)', err
+        return 'failure', f'object at wrong height (dz {dz * 100:.1f} cm)', err, 'wrong_height'
     if obj_extent is not None and expected_extent is not None:
         cur = sorted(float(v) for v in obj_extent[:2])
         ref = sorted(float(v) for v in expected_extent[:2])
@@ -303,8 +301,26 @@ def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height
                 max(cur[1] / ref[1], ref[1] / cur[1]),
             )
             if ar_ratio > VERIFY_EXTENT_RATIO or scale_ratio > VERIFY_EXTENT_RATIO:
-                return 'failure', 'object fell over (top surface changed shape)', err
-    return 'success', 'object on target', err
+                return ('failure', 'object fell over (top surface changed shape)',
+                        err, 'fell_over')
+    return 'success', 'object on target', err, None
+
+
+def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height,
+                    obj_extent=None, expected_extent=None):
+    """
+    3D placement check.
+
+    Success iff the object's xy is within the target's extent (per axis, inset by
+    VERIFY_XY_MARGIN, at least VERIFY_MIN_XY_TOL), its top is at
+    target top + object height (within VERIFY_Z_TOL), and (when both extents are
+    available) its top-surface footprint matches what was seen at LOCATING.
+    Returns (result, reason, placement_error_m), placement error being the xy distance.
+    """
+    result, reason, err, _ = check_placement_with_code(
+        obj_pos, obj_top_z, target_pos, target_extent, object_height,
+        obj_extent=obj_extent, expected_extent=expected_extent)
+    return result, reason, err
 
 
 class PlannerNode(Node):
@@ -331,6 +347,10 @@ class PlannerNode(Node):
         self.target_pos = None   # target top-surface centre [x, y, top_z]
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None  # [dx, dy] top-surface extent stored at LOCATING
+        self.reference_extent = None  # first-seen extent of the object (fallen-object check)
+        # label -> first top-surface extent seen in this session. Objects start upright, so this
+        # is the upright footprint; a retry must not take an already-fallen object as reference.
+        self.first_extents = {}
         self.pick_yaw = 0.0
         self.target_info = None  # {'source': '3d'|'2d', 'extent', 'pixel'} stored at LOCATING
         self.current_joints = None
@@ -367,7 +387,8 @@ class PlannerNode(Node):
             self.detect_ema = {}  # judge the final scene, not lagged averages
         self.publish_status()
 
-    def publish_status(self, result=None, reason=None, placement_error_m=None):
+    def publish_status(self, result=None, reason=None, placement_error_m=None,
+                       reason_code=None):
         status = {'state': self.state}
         if self.current_task:
             status['task'] = self.current_task
@@ -377,9 +398,17 @@ class PlannerNode(Node):
             status['reason'] = reason
         if placement_error_m is not None:
             status['placement_error_m'] = placement_error_m
+        if reason_code is not None:
+            status['reason_code'] = reason_code
         self.status_pub.publish(String(data=json.dumps(status)))
 
-    def finish(self, result, message, reason=None, placement_error_m=None):
+    def finish(self, result, message, reason=None, placement_error_m=None,
+               reason_code=None):
+        if result == 'failure':
+            if reason_code is None:
+                reason_code = 'unknown'
+            elif reason_code not in REASON_CODES:
+                raise ValueError(f'Invalid reason_code: {reason_code!r}')
         if reason is not None:
             message = f'{message} ({reason})'
         if placement_error_m is not None:
@@ -389,7 +418,7 @@ class PlannerNode(Node):
         else:
             self.get_logger().warn(message)
         self.state = 'IDLE'
-        self.publish_status(result, reason, placement_error_m)
+        self.publish_status(result, reason, placement_error_m, reason_code)
         self.current_task = None
 
     # -------------------------------------------------------------- callbacks
@@ -415,6 +444,7 @@ class PlannerNode(Node):
         self.target_pos = None
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None
+        self.reference_extent = None
         self.pick_yaw = 0.0
         self.target_info = None
         self.detect_ema = {}
@@ -442,6 +472,9 @@ class PlannerNode(Node):
             return
         if not isinstance(raw, dict):
             self.get_logger().error('Perception message is not a JSON object.')
+            return
+
+        if self.state == 'LOCATING' and self.current_task and not self._at_home_for_locate():
             return
 
         detections = parse_detections(raw)
@@ -474,6 +507,9 @@ class PlannerNode(Node):
             if xy is not None:
                 self.object_height = height
                 self.object_extent = extent
+                if extent is not None:
+                    self.first_extents.setdefault(obj_name, extent)
+                self.reference_extent = self.first_extents.get(obj_name, extent)
                 self.object_pos = [xy[0], xy[1], grasp_z(height)]
 
         tgt = detections.get(tgt_name)
@@ -512,11 +548,12 @@ class PlannerNode(Node):
         info = self.target_info or {}
         # The target pose comes from LOCATING: a stacked object hides its target's top.
         if obj['position'] is not None and info.get('source') == '3d':
-            result, reason, err = check_placement(
+            result, reason, err, code = check_placement_with_code(
                 obj['position'], obj['top_z'], self.target_pos,
                 info.get('extent'), self.object_height,
-                obj_extent=obj.get('extent'), expected_extent=self.object_extent)
-            self.finish(result, f'{result.upper()}: placement check', reason, err)
+                obj_extent=obj.get('extent'), expected_extent=self.reference_extent)
+            self.finish(result, f'{result.upper()}: placement check', reason, err,
+                        reason_code=code)
             return
         # 2D fallback: no 3D position for the object or the target.
         if obj['pixel'] is None or info.get('pixel') is None:
@@ -527,7 +564,8 @@ class PlannerNode(Node):
             self.finish('success', 'SUCCESS: placement check', 'verified in 2D only')
         else:
             self.finish('failure', 'FAILURE: placement check',
-                        f'object not on target ({dist:.0f} px off, 2D only)')
+                        f'object not on target ({dist:.0f} px off, 2D only)',
+                        reason_code='off_target')
 
     # --------------------------------------------------------------- geometry
 
@@ -629,13 +667,31 @@ class PlannerNode(Node):
 
         if self.state == 'LOCATING':
             if elapsed > LOCATE_TIMEOUT:
-                self.finish('failure', 'Could not locate object/target; giving up.')
+                task = self.current_task or {}
+                obj_name = task.get('object', 'object')
+                tgt_name = task.get('target', 'target')
+                if self.object_pos is None and self.target_pos is None:
+                    code, reason = 'not_found', f'{obj_name} and {tgt_name} not visible'
+                elif self.object_pos is None:
+                    code, reason = 'not_found', f'{obj_name} not visible'
+                else:
+                    code, reason = 'target_not_found', f'{tgt_name} not visible'
+                self.finish('failure', 'Could not locate object/target; giving up.',
+                            reason=reason, reason_code=code)
+                return
+            self.publish_joints(HOME_JOINTS, GRIPPER_OPEN)
             return
         if self.state == 'VERIFYING':
             if elapsed > VERIFY_TIMEOUT:
-                self.finish('failure', 'FAILURE: placement check', 'object not visible')
+                self.finish('failure', 'FAILURE: placement check', 'object not visible',
+                            reason_code='not_found')
             return
         if self.state not in STATES:
+            return
+        if (self.state in ('LIFTING', 'MOVING_TO_PLACE', 'DESCENDING_PLACE')
+                and self.grasp_is_empty()):
+            self.finish('failure', 'Object dropped during transport.',
+                        reason='object slipped from gripper', reason_code='dropped')
             return
 
         target_key, gripper, min_t, max_t, next_state = STATES[self.state]
@@ -651,11 +707,20 @@ class PlannerNode(Node):
             return
         if self.goal_reached():
             if self.state == 'GRASPING' and self.grasp_is_empty():
-                self.finish('failure', 'Grasp failed: the gripper closed on nothing.')
+                self.finish('failure', 'Grasp failed: the gripper closed on nothing.',
+                            reason='gripper closed on nothing', reason_code='grasp_empty')
                 return
             self.get_logger().info(f'{self.state} done -> {next_state}')
             self.set_state(next_state)
         elif elapsed > max_t:
+            if self.state == 'GRASPING' and self.grasp_is_empty():
+                self.finish('failure', 'Grasp failed: the gripper closed on nothing.',
+                            reason='gripper closed on nothing', reason_code='grasp_empty')
+                return
+            if self.state == 'RELEASING':
+                self.finish('failure', 'Release timed out: the gripper did not open.',
+                            reason='RELEASING timed out', reason_code='timeout')
+                return
             self.get_logger().warn(
                 f'{self.state} timed out after {max_t:.0f}s -> {next_state}')
             self.set_state(next_state)
@@ -682,6 +747,14 @@ class PlannerNode(Node):
     def grasp_is_empty(self):
         fingers = self.latest_fingers()
         return fingers is not None and max(fingers) < GRASP_EMPTY_WIDTH
+
+    def _at_home_for_locate(self):
+        if self.current_joints is None or len(self.current_joints) < NUM_ARM_JOINTS:
+            return True
+        if self.now() - self.state_start > 3.0:
+            return True
+        err = np.abs(np.array(self.current_joints[:NUM_ARM_JOINTS]) - np.array(HOME_JOINTS))
+        return bool(err.max() < REACHED_TOL)
 
     def arm_reached(self, target):
         if self.prev_cmd is None or self.current_joints is None:
