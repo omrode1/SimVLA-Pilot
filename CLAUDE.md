@@ -26,8 +26,22 @@ that changes behaviour, decisions or status must update the relevant section her
      ```
    - Check `git config user.email` and `gh api user --jq .login` before every commit/push.
 4. Run the tests (below) before every commit that touches code; all must pass.
-5. Delegated/parallel work: the owner prefers the `agy` CLI (`agy -p "<brief>" --mode auto`) over
-   built-in subagents. Scope each brief to specific files and review every diff before committing.
+5. **Orchestration (how multi-part work is done).** The lead agent is the orchestrator ("captain"):
+   it plans, writes briefs, reviews and merges; token-heavy implementation and long runs go to `agy`
+   CLI workers (the owner prefers `agy` over built-in subagents). Nothing lands without the captain's review.
+   - Split the issue into lanes with disjoint files and an interface agreed in the briefs up front.
+     One git worktree + branch per lane: `../SimVLA-Pilot-wt/lane-<x>` on `lane/<issue><x>`, from the
+     feature branch.
+   - Run headless: `timeout 7200 agy -p "$(cat brief.md)" --add-dir <worktree> > agy-<x>.log 2>&1`.
+     (`--mode auto` fails on the owner's laptop, AppArmor; default mode still runs shell commands.)
+   - Every brief starts with the rules: work only in its worktree and listed files; no commits, pushes,
+     merges or branch changes; no background processes, wrap long commands in `timeout`; run the tests
+     and the harness; write a report (files changed, design notes, exact commands + results, anything
+     suspicious) to a given path.
+   - The captain reviews every diff (look for seed-/case-specific hacks and weakened tests), re-runs the
+     acceptance numbers independently, then commits as omrode1 on the lane branch and merges it
+     `--no-ff` into the feature branch. Only the feature branch gets a PR to `main` (rule 2 still applies).
+   - Report the lanes' and the captain's own numbers in the PR.
 
 ## What this is
 
