@@ -60,13 +60,15 @@ vla_ws/src/
                    launch/vla_system.launch.py   whole stack (args: use_gui, planner, model)
   vla_perception/  perception_node.py   YOLOv8 + colour blobs -> 3D top-surface positions (detect_objects)
                    camera_model.py      the one camera model (matrices, intrinsics, back-projection)
-  vla_brain/       vlm_planner.py       ROS-free VLM planning logic (schema, prompt, validation)
-                   vlm_planner_node.py  default planner: command -> plan -> runs steps one by one
+  vla_brain/       vlm_planner.py       ROS-free VLM planning + replanning logic (schema, prompts, validation)
+                   plan_executor.py     ROS-free step bookkeeping: send/retry/replan/done/failed, bounded
+                   vlm_planner_node.py  default planner: command -> plan -> runs steps, retries/replans on failure
                    llm_node.py          keyword parser (planner:=keyword; also the VLM fallback)
                    planner_node.py      pick-and-place state machine + IK (one step at a time)
 scripts/eval_planner.py   offline eval of the VLM planner (14 fixed requests)
 scripts/sim_harness.py    ground-truth eval of pick-and-place/stacking: physics + perception + real
                           PlannerNode in one process on sim time, seeded layouts (see Evaluation)
+scripts/e2e/inject_drop.py  ROS end-to-end failure injection (needs launch arg sim_debug:=True)
 scripts/check_joints.py   lists Panda joint indices
 ```
 
@@ -75,13 +77,14 @@ scripts/check_joints.py   lists Panda joint indices
 | Topic | Type | Content |
 |---|---|---|
 | `/user_command` | String | free text request |
-| `/planner/response` | String JSON | `{"status": planning\|accepted\|executing\|done\|rejected\|failed\|error\|busy, "message", "command", "steps"?, "source"?}` |
+| `/planner/response` | String JSON | `{"status": planning\|accepted\|executing\|replanning\|done\|rejected\|failed\|error\|busy, "message", "command", "steps"?, "source"?, "history"?}` |
 | `/task_plan` | String JSON | one step `{"action": "pick_and_place", "object": <label>, "target": <label>}` |
-| `/task_status` | String JSON | `{"state", "task", "result"?: success\|failure, "reason"?, "placement_error_m"?}` |
+| `/task_status` | String JSON | `{"state", "task", "result"?: success\|failure, "reason"?, "reason_code"?, "placement_error_m"?}` (codes: `plan_executor.REASON_CODES`) |
 | `/perception/detections` | String JSON | `{label: {"pixel": [u, v], "position": [x, y, top_z] \| null, "top_z", "extent": [dx, dy], "n_points"}}` |
 | `/camera/image_raw`, `/camera/depth/image_raw`, `/camera/camera_info` | Image (rgb8 / 32FC1 metres, optical-axis depth), CameraInfo | 640x480, vertical FOV 60° |
 | `/joint_commands`, `/joint_states` | Float64MultiArray | 7 arm joints + 2 finger joints |
 | `/clock` | rosgraph_msgs/Clock | simulated time (240 Hz steps) |
+| `/sim/debug/set_pose` | String JSON | testing only (`sim_debug:=True`): `{"label", "position": [x, y, z]}` teleports an object upright |
 
 Labels: `red_cube`, `green_cube`, `yellow_cylinder`, `cup`, `blue_platform` (static, never picked).
 
@@ -112,6 +115,13 @@ python scripts/sim_harness.py --scenario all --layout random --seeds 0-19 --perc
 ```
 Reports ground-truth success, the planner's verdict, false successes/failures and placement error.
 **False successes must stay 0.** Report before/after tables in the PR.
+Recovery (issue #5): inject one failure per episode and score the whole task (false "done" must stay 0):
+```bash
+python scripts/sim_harness.py --scenario recovery --inject all --layout random --seeds 0-19   # keyword replanner
+python scripts/sim_harness.py --scenario recovery --inject all --seeds 0-4 --replanner vlm --max-retries 0
+```
+`--max-retries 0` sends every failure to the replanner; without it nearly everything recovers by a
+plain retry and the VLM path is never exercised (that is how the VLM false-"done" bugs were found).
 Code style: ament flake8 (single quotes, google import order, max line 99) and pep257 — the tests fail otherwise.
 
 ## Key design decisions (and why) — do not undo without evidence
@@ -139,6 +149,14 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   target's top face, height, and that the top-surface shape did not change (fallen object, ratio 1.35).
 - **Collision-aware pick yaw (#3)**: depth points around the object (incl. unlabelled ones like the
   white cup) vs a z-tiered finger/hand footprint; yaw 0 unless blocked, then 90 deg, then a sweep.
+- **Recovery (#5)**: `PlanExecutor` retries the same step once for `grasp_empty/dropped/off_target/
+  timeout`, replans (VLM, max 2 per command) for scene changes (`not_found`, `fell_over`, ...) or a
+  failed retry, and caps total steps. **A replan may fix or reorder the remaining steps but never drop
+  or swap one**: `apply_replan` appends any requested step it left out (qwen2.5vl:3b redid only the
+  failed step -> false "done"). `keyword_replan` (VLM fallback) is all-or-nothing for the same reason.
+- **Fallen-object reference (#5)**: the verifier compares against the object's *first-seen* footprint
+  (objects start upright); a retry after knocking an object over must not take the lying footprint as
+  normal (that passed a cylinder placed on its side).
 - **VLM planner** (`vlm_planner.py`): Ollama `/api/chat` with a JSON-schema `format` whose enums are
   the *visible* labels. The `object` enum includes static labels on purpose — restricting it made
   the model silently substitute another object; `validate_plan` rejects static/unknown/self-placement.
@@ -152,31 +170,37 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-18 (issue #3 PR: 3D perception, placement and verification):
-- Harness, random layouts 0-19: single pick-and-place 60/60, stacking 20/20, **0 false successes,
-  0 false failures** (pre-#3 baseline: stacking 0/10 with 10 false successes).
-- ROS end to end: VLM request "red cube on the platform, then green on top" executes both steps and
-  the stack is correct (camera-checked); placement errors 1.2 / 1.5 cm.
-- VLM planner: 14/14 on `scripts/eval_planner.py` (small, prompt tuned on it — a baseline).
-- Tests: 141 unit/lint tests pass (vla_brain 89, vla_perception 26, vla_simulation 26).
+As of 2026-12-18 (issue #5 PR: replanning and recovery):
+- Harness, random layouts 0-19, no injection: single 60/60, stack 20/20, 0 false successes/failures.
+- Recovery, layouts 0-19, keyword replanner: drop 80/80, nudge 80/80, move 78/80, **0 false "done"**.
+- Recovery with forced VLM replans (`--max-retries 0`, layouts 0-4): drop 19/20, nudge 20/20,
+  move 14/20, 0 false "done" (8/60 false "done" before the completeness + footprint fixes).
+- ROS end to end with two injected drops during "red on the platform, then green on top":
+  dropped -> retry -> dropped -> replanning (VLM ~53 s on CPU) -> done; stack correct (camera-checked).
+- VLM eval: plan 14/14, replan 7/7 (`scripts/eval_planner.py`; small set, a baseline).
+- Tests: 219 unit/lint tests pass (vla_brain 159, vla_perception 26, vla_simulation 34).
 
 ## Known issues / next steps (in priority order)
 
-1. Fallen-object check uses world-axis-aligned top-surface extents: a cylinder that falls at ~45 deg
+1. A knocked-over cylinder cannot be recovered (no skill to stand it up): those episodes end
+   `failed` (correctly). In the harness's `move` injection the gripper sometimes flings the moved
+   object out of reach (physics), which caps forced-replan recovery at ~70% for `move`.
+2. Fallen-object check uses world-axis-aligned top-surface extents: a cylinder that falls at ~45 deg
    yaw could look upright. Fix: oriented extents (PCA) in perception. Object height assumes the object
    is picked from the floor (re-stacking a stacked object would get the wrong height).
-2. Ollama installed as a **snap** cannot see CUDA → model runs 100% on CPU (~30 s per plan with
-   image). Fix: official Ollama installer (needs sudo). Check with `ollama ps` (PROCESSOR column).
-3. Perception: colour thresholds for the primitives (largest blob per colour, so only one object per
+3. Ollama installed as a **snap** cannot see CUDA → model runs 100% on CPU (~30 s per plan with
+   image; a replan ~50 s in the loop). Fix: official Ollama installer (needs sudo). Check with `ollama ps` (PROCESSOR column).
+4. Perception: colour thresholds for the primitives (largest blob per colour, so only one object per
    colour); YOLO only finds COCO classes and the harness runs without YOLO (cup invisible there).
    Next: open-vocabulary detection (OWLv2 / Grounding-DINO).
-4. Interfaces are JSON-in-String and `/joint_states` is Float64MultiArray (not sensor_msgs/JointState);
+5. Interfaces are JSON-in-String and `/joint_states` is Float64MultiArray (not sensor_msgs/JointState);
    no TF tree; camera parameters are duplicated in sim and planner. Phase 1: typed msgs/action, TF, YAML params.
-5. Nodes take >10 s to exit on SIGINT.
-6. `agy --mode auto` fails on the owner's laptop (AppArmor blocks unprivileged user namespaces);
+6. Nodes take >10 s to exit on SIGINT (rclpy scripts may ignore SIGTERM; kill by PID).
+7. `agy --mode auto` fails on the owner's laptop (AppArmor blocks unprivileged user namespaces);
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
-7. No replanning: a failed step stops the plan; the VLM does not retry or replan.
+8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
+   `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
 
-Roadmap after that: Ollama on GPU → VLM replanning on step failure → LeRobot data engine (randomised scenes, scripted
+Roadmap after that: Ollama on GPU → LeRobot data engine (randomised scenes, scripted
 expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
 scripted baseline.
