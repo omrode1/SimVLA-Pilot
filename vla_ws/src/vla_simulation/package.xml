@@ -21,7 +21,6 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>vla_perception</exec_depend>
   <exec_depend>vla_brain</exec_depend>
-  <exec_depend>vla_demo</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
