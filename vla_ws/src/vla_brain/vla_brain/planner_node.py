@@ -106,6 +106,16 @@ def parse_detections(raw):
                 'top_z': float(top_z) if top_z is not None else pos[2],
                 'extent': [float(c) for c in extent[:2]] if extent is not None else None,
             }
+            if 'oriented_extent' in entry:
+                oe = entry.get('oriented_extent')
+                out[label]['oriented_extent'] = (
+                    [float(c) for c in oe[:2]]
+                    if oe is not None and len(oe) >= 2
+                    else None
+                )
+            if 'yaw' in entry:
+                yaw = entry.get('yaw')
+                out[label]['yaw'] = float(yaw) if yaw is not None else None
         elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
             out[label] = {'pixel': [float(entry[0]), float(entry[1])], 'position': None,
                           'top_z': None, 'extent': None}
@@ -132,6 +142,11 @@ def smooth_detection(prev, det):
     top = _ema(None if prev['top_z'] is None else [prev['top_z']],
                None if det['top_z'] is None else [det['top_z']])
     out['top_z'] = top[0] if top is not None else None
+    if 'oriented_extent' in prev or 'oriented_extent' in det:
+        out['oriented_extent'] = _ema(prev.get('oriented_extent'), det.get('oriented_extent'))
+    if 'yaw' in prev or 'yaw' in det:
+        yaw = det.get('yaw')
+        out['yaw'] = prev.get('yaw') if yaw is None else yaw
     return out
 
 
@@ -269,8 +284,25 @@ def choose_pick_yaw(obj_xy, obj_name, detections, depth_image=None,
     return best_yaw
 
 
+def _extent_changed(cur_extent, ref_extent):
+    """Return True if sorted extents differ beyond VERIFY_EXTENT_RATIO."""
+    cur = sorted(float(v) for v in cur_extent[:2])
+    ref = sorted(float(v) for v in ref_extent[:2])
+    if cur[0] <= 0.0 or ref[0] <= 0.0:
+        return False
+    cur_ar = cur[1] / cur[0]
+    ref_ar = ref[1] / ref[0]
+    ar_ratio = max(cur_ar / ref_ar, ref_ar / cur_ar)
+    scale_ratio = max(
+        max(cur[0] / ref[0], ref[0] / cur[0]),
+        max(cur[1] / ref[1], ref[1] / cur[1]),
+    )
+    return ar_ratio > VERIFY_EXTENT_RATIO or scale_ratio > VERIFY_EXTENT_RATIO
+
+
 def check_placement_with_code(obj_pos, obj_top_z, target_pos, target_extent, object_height,
-                              obj_extent=None, expected_extent=None):
+                              obj_extent=None, expected_extent=None,
+                              obj_oriented_extent=None, expected_oriented_extent=None):
     """
     3D placement check returning a failure reason_code alongside the human reason.
 
@@ -289,37 +321,36 @@ def check_placement_with_code(obj_pos, obj_top_z, target_pos, target_extent, obj
     dz = obj_top_z - (target_pos[2] + object_height)
     if abs(dz) > VERIFY_Z_TOL:
         return 'failure', f'object at wrong height (dz {dz * 100:.1f} cm)', err, 'wrong_height'
-    if obj_extent is not None and expected_extent is not None:
-        cur = sorted(float(v) for v in obj_extent[:2])
-        ref = sorted(float(v) for v in expected_extent[:2])
-        if cur[0] > 0.0 and ref[0] > 0.0:
-            cur_ar = cur[1] / cur[0]
-            ref_ar = ref[1] / ref[0]
-            ar_ratio = max(cur_ar / ref_ar, ref_ar / cur_ar)
-            scale_ratio = max(
-                max(cur[0] / ref[0], ref[0] / cur[0]),
-                max(cur[1] / ref[1], ref[1] / cur[1]),
-            )
-            if ar_ratio > VERIFY_EXTENT_RATIO or scale_ratio > VERIFY_EXTENT_RATIO:
-                return ('failure', 'object fell over (top surface changed shape)',
-                        err, 'fell_over')
+    if obj_oriented_extent is not None and expected_oriented_extent is not None:
+        cur_ext, ref_ext = obj_oriented_extent, expected_oriented_extent
+    elif obj_extent is not None and expected_extent is not None:
+        cur_ext, ref_ext = obj_extent, expected_extent
+    else:
+        cur_ext, ref_ext = None, None
+    if cur_ext is not None and ref_ext is not None and _extent_changed(cur_ext, ref_ext):
+        return ('failure', 'object fell over (top surface changed shape)',
+                err, 'fell_over')
     return 'success', 'object on target', err, None
 
 
 def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height,
-                    obj_extent=None, expected_extent=None):
+                    obj_extent=None, expected_extent=None,
+                    obj_oriented_extent=None, expected_oriented_extent=None):
     """
     3D placement check.
 
     Success iff the object's xy is within the target's extent (per axis, inset by
     VERIFY_XY_MARGIN, at least VERIFY_MIN_XY_TOL), its top is at
-    target top + object height (within VERIFY_Z_TOL), and (when both extents are
-    available) its top-surface footprint matches what was seen at LOCATING.
-    Returns (result, reason, placement_error_m), placement error being the xy distance.
+    target top + object height (within VERIFY_Z_TOL), and (when both oriented or
+    axis-aligned extents are available) its top-surface footprint matches what was
+    first seen. Returns (result, reason, placement_error_m), placement error being
+    the xy distance.
     """
     result, reason, err, _ = check_placement_with_code(
         obj_pos, obj_top_z, target_pos, target_extent, object_height,
-        obj_extent=obj_extent, expected_extent=expected_extent)
+        obj_extent=obj_extent, expected_extent=expected_extent,
+        obj_oriented_extent=obj_oriented_extent,
+        expected_oriented_extent=expected_oriented_extent)
     return result, reason, err
 
 
@@ -348,9 +379,16 @@ class PlannerNode(Node):
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None  # [dx, dy] top-surface extent stored at LOCATING
         self.reference_extent = None  # first-seen extent of the object (fallen-object check)
+        # first-seen oriented extent [long, short] of the object (fallen-object check)
+        self.reference_oriented_extent = None
         # label -> first top-surface extent seen in this session. Objects start upright, so this
         # is the upright footprint; a retry must not take an already-fallen object as reference.
         self.first_extents = {}
+        # label -> first oriented top-surface extent [long, short] seen in this session.
+        self.first_oriented_extents = {}
+        # label -> first top-surface height seen in this session. Objects start on the floor, so
+        # this is the real object height even when later picked from a stack.
+        self.first_heights = {}
         self.pick_yaw = 0.0
         self.target_info = None  # {'source': '3d'|'2d', 'extent', 'pixel'} stored at LOCATING
         self.current_joints = None
@@ -445,6 +483,7 @@ class PlannerNode(Node):
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None
         self.reference_extent = None
+        self.reference_oriented_extent = None
         self.pick_yaw = 0.0
         self.target_info = None
         self.detect_ema = {}
@@ -494,23 +533,35 @@ class PlannerNode(Node):
         obj = detections.get(obj_name)
         if obj is not None:
             if obj['position'] is not None:
-                # Assumption: objects are picked from the floor (z = 0), so the object's
-                # height equals its top_z.
-                height = obj['top_z']
+                top_z = obj['top_z']
                 xy = obj['position'][:2]
                 extent = list(obj['extent'][:2]) if obj['extent'] is not None else None
+                oe = obj.get('oriented_extent')
+                oriented_extent = list(oe[:2]) if oe is not None and len(oe) >= 2 else None
             else:
                 world = self.pixel_to_world(*obj['pixel'], plane_z=OBJECT_PLANE_Z)
-                height = DEFAULT_OBJECT_HEIGHT
+                top_z = DEFAULT_OBJECT_HEIGHT
                 xy = world[:2] if world else None
                 extent = None
+                oriented_extent = None
             if xy is not None:
+                if obj['position'] is not None and top_z is not None:
+                    self.first_heights.setdefault(obj_name, top_z)
+                    height = self.first_heights[obj_name]
+                    grasp_height = top_z
+                else:
+                    height = DEFAULT_OBJECT_HEIGHT
+                    grasp_height = DEFAULT_OBJECT_HEIGHT
                 self.object_height = height
                 self.object_extent = extent
                 if extent is not None:
                     self.first_extents.setdefault(obj_name, extent)
                 self.reference_extent = self.first_extents.get(obj_name, extent)
-                self.object_pos = [xy[0], xy[1], grasp_z(height)]
+                if oriented_extent is not None:
+                    self.first_oriented_extents.setdefault(obj_name, oriented_extent)
+                self.reference_oriented_extent = self.first_oriented_extents.get(
+                    obj_name, oriented_extent)
+                self.object_pos = [xy[0], xy[1], grasp_z(grasp_height)]
 
         tgt = detections.get(tgt_name)
         if tgt is not None:
@@ -551,7 +602,9 @@ class PlannerNode(Node):
             result, reason, err, code = check_placement_with_code(
                 obj['position'], obj['top_z'], self.target_pos,
                 info.get('extent'), self.object_height,
-                obj_extent=obj.get('extent'), expected_extent=self.reference_extent)
+                obj_extent=obj.get('extent'), expected_extent=self.reference_extent,
+                obj_oriented_extent=obj.get('oriented_extent'),
+                expected_oriented_extent=self.reference_oriented_extent)
             self.finish(result, f'{result.upper()}: placement check', reason, err,
                         reason_code=code)
             return

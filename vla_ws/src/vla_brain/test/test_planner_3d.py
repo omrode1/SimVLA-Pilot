@@ -26,9 +26,15 @@ class FakePub:
         self.msgs.append(msg)
 
 
-def det3d(x, y, top_z, extent=(0.05, 0.05), pixel=(320.0, 240.0)):
-    return {'pixel': list(pixel), 'position': [x, y, top_z], 'top_z': top_z,
-            'extent': list(extent) if extent is not None else None, 'n_points': 200}
+def det3d(x, y, top_z, extent=(0.05, 0.05), pixel=(320.0, 240.0),
+          oriented_extent=None, yaw=None):
+    det = {'pixel': list(pixel), 'position': [x, y, top_z], 'top_z': top_z,
+           'extent': list(extent) if extent is not None else None, 'n_points': 200}
+    if oriented_extent is not None:
+        det['oriented_extent'] = list(oriented_extent)
+    if yaw is not None:
+        det['yaw'] = yaw
+    return det
 
 
 @pytest.fixture
@@ -42,7 +48,10 @@ def node(planner, monkeypatch):
     planner.object_height = DEFAULT_OBJECT_HEIGHT
     planner.object_extent = None
     planner.reference_extent = None
+    planner.reference_oriented_extent = None
     planner.first_extents = {}
+    planner.first_oriented_extents = {}
+    planner.first_heights = {}
     planner.pick_yaw = 0.0
     planner.target_info = None
     planner.current_joints = None
@@ -323,6 +332,170 @@ def test_verify_missing_extent_falls_back(node):
     send(node, {'yellow_cylinder': det3d(0.5, 0.3, PLATFORM_TOP + CUBE, extent=(0.048, 0.026))})
     status = last_status(node)
     assert status['result'] == 'success'
+
+
+# -------------------------------------------- real object height (from stack)
+
+def test_locate_picked_from_stack_uses_first_seen_height(node):
+    # Step 1: green_cube starts on the floor (height 0.05).
+    start_task(node, obj='green_cube', target='red_cube')
+    send(node, {'green_cube': det3d(0.6, -0.2, CUBE),
+                'red_cube': det3d(0.5, -0.2, 0.04)})
+    assert node.first_heights['green_cube'] == pytest.approx(CUBE)
+
+    # Step 2: green_cube is now on a stack (top_z 0.09).
+    node.finish('success', 'placed on stack')
+    start_task(node, obj='green_cube', target='blue_platform')
+    send(node, {'green_cube': det3d(0.5, -0.2, 0.09),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    assert node.object_pos == pytest.approx([0.5, -0.2, grasp_z(0.09)])
+    assert node.object_height == pytest.approx(CUBE)
+    assert node.arm_target_position('place')[2] == pytest.approx(place_z(PLATFORM_TOP, CUBE))
+
+    node.set_state('VERIFYING')
+    send(node, {'green_cube': det3d(0.5, 0.3, PLATFORM_TOP + CUBE)})
+    assert last_status(node)['result'] == 'success'
+
+
+def test_first_heights_per_label_not_overwritten(node):
+    start_task(node, obj='green_cube', target='blue_platform')
+    send(node, {'green_cube': det3d(0.6, -0.2, 0.05),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.finish('success', 'done')
+
+    start_task(node, obj='red_cube', target='blue_platform')
+    send(node, {'red_cube': det3d(0.5, -0.2, 0.07),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.finish('success', 'done')
+
+    start_task(node, obj='green_cube', target='blue_platform')
+    send(node, {'green_cube': det3d(0.5, -0.2, 0.10),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    assert node.first_heights == {'green_cube': pytest.approx(0.05),
+                                  'red_cube': pytest.approx(0.07)}
+    assert node.object_height == pytest.approx(0.05)
+
+
+def test_unknown_label_uses_current_top_z(node):
+    start_task(node, obj='mystery_box', target='blue_platform')
+    send(node, {'mystery_box': det3d(0.5, -0.2, 0.08),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    assert node.object_height == pytest.approx(0.08)
+    assert node.object_pos[2] == pytest.approx(grasp_z(0.08))
+    assert node.arm_target_position('place')[2] == pytest.approx(place_z(PLATFORM_TOP, 0.08))
+
+
+# -------------------------------------------- oriented fallen-object check
+
+def test_parse_and_smooth_oriented_extent_and_yaw(node):
+    raw = {'yellow_cylinder': det3d(0.5, -0.2, CUBE, extent=(0.042, 0.042),
+                                    oriented_extent=(0.05, 0.03), yaw=0.785)}
+    out = parse_detections(raw)
+    assert out['yellow_cylinder']['oriented_extent'] == [0.05, 0.03]
+    assert out['yellow_cylinder']['yaw'] == pytest.approx(0.785)
+
+    start_task(node, obj='missing', target='blue_platform')
+    node.state = 'IDLE'
+    send(node, raw)
+    send(node, {'yellow_cylinder': det3d(0.5, -0.2, CUBE, extent=(0.042, 0.042),
+                                         oriented_extent=(0.06, 0.02), yaw=-0.5)})
+    assert node.detect_ema['yellow_cylinder']['oriented_extent'] == pytest.approx([0.052, 0.028])
+    assert node.detect_ema['yellow_cylinder']['yaw'] == pytest.approx(-0.5)
+
+
+def test_check_placement_lying_cylinder_45deg_oriented_fails():
+    # Axis-aligned extent looks square at 45 deg and would pass, but oriented catches it.
+    result, reason, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_extent=[0.040, 0.039], expected_extent=[0.042, 0.042],
+        obj_oriented_extent=[0.050, 0.029], expected_oriented_extent=[0.042, 0.042])
+    assert result == 'failure'
+    assert reason == 'object fell over (top surface changed shape)'
+
+
+def test_check_placement_lying_cylinder_45deg_axis_aligned_fallback_passes():
+    result, reason, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_extent=[0.040, 0.039], expected_extent=[0.042, 0.042])
+    assert result == 'success'
+    assert reason == 'object on target'
+
+
+def test_check_placement_oriented_upright_and_rotated_cube_pass():
+    res_cyl, _, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_oriented_extent=[0.043, 0.042], expected_oriented_extent=[0.042, 0.042])
+    assert res_cyl == 'success'
+
+    res_cube, _, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_oriented_extent=[0.052, 0.051], expected_oriented_extent=[0.048, 0.048])
+    assert res_cube == 'success'
+
+
+@pytest.mark.parametrize('obj_oe,exp_oe', [
+    (None, [0.042, 0.042]),
+    ([0.050, 0.029], None),
+])
+def test_check_placement_partial_oriented_falls_back_to_extent(obj_oe, exp_oe):
+    result, _, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_extent=[0.048, 0.026], expected_extent=[0.042, 0.042],
+        obj_oriented_extent=obj_oe, expected_oriented_extent=exp_oe)
+    assert result == 'failure'
+
+
+def test_verify_oriented_lying_cylinder_45deg_fails(node):
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {
+        'yellow_cylinder': det3d(0.49, -0.25, CUBE, extent=(0.042, 0.042),
+                                 oriented_extent=(0.044, 0.041)),
+        'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15)),
+    })
+    node.set_state('VERIFYING')
+    send(node, {
+        'yellow_cylinder': det3d(0.5, 0.3, PLATFORM_TOP + CUBE, extent=(0.039, 0.039),
+                                 oriented_extent=(0.051, 0.029), yaw=math.pi / 4),
+    })
+    status = last_status(node)
+    assert status['result'] == 'failure'
+    assert status['reason_code'] == 'fell_over'
+
+
+def test_verify_oriented_retry_keeps_upright_reference(node):
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {
+        'yellow_cylinder': det3d(0.49, -0.25, CUBE, extent=(0.042, 0.042),
+                                 oriented_extent=(0.044, 0.041)),
+        'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15)),
+    })
+    node.finish('failure', 'Grasp failed', reason_code='grasp_empty')
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {
+        'yellow_cylinder': det3d(0.48, -0.22, CUBE, extent=(0.039, 0.039),
+                                 oriented_extent=(0.051, 0.029), yaw=math.pi / 4),
+        'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15)),
+    })
+    node.set_state('VERIFYING')
+    send(node, {
+        'yellow_cylinder': det3d(0.5, 0.3, PLATFORM_TOP + CUBE, extent=(0.039, 0.039),
+                                 oriented_extent=(0.051, 0.029), yaw=math.pi / 4),
+    })
+    status = last_status(node)
+    assert status['result'] == 'failure'
+    assert status['reason_code'] == 'fell_over'
+
+
+def test_verify_absent_oriented_extent_falls_back_to_extent(node):
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {'yellow_cylinder': det3d(0.49, -0.25, CUBE, extent=(0.042, 0.042)),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.set_state('VERIFYING')
+    send(node, {'yellow_cylinder': det3d(0.5, 0.3, PLATFORM_TOP + CUBE,
+                                         extent=(0.048, 0.026))})
+    status = last_status(node)
+    assert status['result'] == 'failure'
+    assert status['reason_code'] == 'fell_over'
 
 
 # ------------------------------------------------ neighbour-aware pick yaw
