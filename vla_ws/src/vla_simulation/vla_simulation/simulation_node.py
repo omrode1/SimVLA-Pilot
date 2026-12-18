@@ -1,5 +1,7 @@
 """PyBullet simulation node: Franka Panda, tabletop scene and a fixed RGB-D camera."""
 
+import collections
+import copy
 import json
 
 from cv_bridge import CvBridge
@@ -8,12 +10,26 @@ import pybullet as p
 import pybullet_data
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float64MultiArray, String
 
-from vla_simulation.scene import DEFAULT_LAYOUT, random_layout, spawn_scene
+from vla_simulation.scene import (
+    DEFAULT_LAYOUT,
+    find_free_spawn_position,
+    is_position_free,
+    layout_to_registry,
+    make_spawn_spec,
+    object_half_height,
+    random_layout,
+    RESERVED_COLORS,
+    SHAPE_CATALOG,
+    spawn_object,
+    spawn_scene,
+    used_colors,
+)
 
 PHYSICS_HZ = 240
 CAMERA_EVERY_N_STEPS = 24      # 10 Hz in simulated time
@@ -71,15 +87,35 @@ class VLASimulationNode(Node):
             if b'finger' in info[1]:
                 p.changeDynamics(self.robot_id, i, lateralFriction=2.0, spinningFriction=0.1)
 
+        self.pending_scene_commands = collections.deque()
+        self.scene_objects = {}
+        self.scene_bodies = {}
+
+        objects_qos = QoSProfile(
+            depth=1,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        self.objects_pub = self.create_publisher(String, '/sim/objects', objects_qos)
+        self.events_pub = self.create_publisher(String, '/sim/events', 10)
+
         self.spawn_scene()
         self.setup_camera()
 
         self.joint_sub = self.create_subscription(
             Float64MultiArray, '/joint_commands', self.joint_callback, 10)
         self.joint_pub = self.create_publisher(Float64MultiArray, '/joint_states', 10)
+        self.create_subscription(String, '/sim/spawn', self._queue_spawn, 10)
+        self.create_subscription(String, '/sim/remove', self._queue_remove, 10)
+        self.create_subscription(String, '/sim/reset', self._queue_reset, 10)
         if self.debug_topics:
             self.create_subscription(String, '/sim/debug/set_pose', self.set_pose_callback, 10)
-            self.get_logger().warn('Debug topic /sim/debug/set_pose enabled (testing only).')
+            self.poses_pub = self.create_publisher(String, '/sim/debug/poses', 10)
+            self.create_subscription(
+                String, '/sim/debug/get_poses', self._queue_get_poses, 10)
+            self.get_logger().warn(
+                'Debug topics /sim/debug/set_pose and /sim/debug/get_poses enabled (testing only).'
+            )
 
         # The simulator owns time: it publishes /clock, and the other nodes run with
         # use_sim_time, so their timing is right however fast the physics runs.
@@ -117,17 +153,162 @@ class VLASimulationNode(Node):
         self.cam_info.r = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
         self.cam_info.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, 0.0, 0.0, 0.0, 1.0, 0.0]
 
-    def spawn_scene(self):
-        layout = DEFAULT_LAYOUT if self.scene_seed < 0 else random_layout(self.scene_seed)
-        self.scene_bodies = spawn_scene(layout, client_id=self.physics_client)
-        self.platform_id = self.scene_bodies['blue_platform']
-        self.cube_id = self.scene_bodies['red_cube']
-        self.green_cube_id = self.scene_bodies['green_cube']
-        self.yellow_cyl_id = self.scene_bodies['yellow_cylinder']
-        self.cup_id = self.scene_bodies['cup']
+    def spawn_scene(self, layout=None):
+        if layout is None:
+            layout = DEFAULT_LAYOUT if self.scene_seed < 0 else random_layout(self.scene_seed)
+        copied = [copy.deepcopy(obj) for obj in layout]
+        self.scene_bodies = spawn_scene(copied, client_id=self.physics_client)
+        self.scene_objects = {obj['label']: obj for obj in copied}
+        self.platform_id = self.scene_bodies.get('blue_platform')
+        self.cube_id = self.scene_bodies.get('red_cube')
+        self.green_cube_id = self.scene_bodies.get('green_cube')
+        self.yellow_cyl_id = self.scene_bodies.get('yellow_cylinder')
+        self.cup_id = self.scene_bodies.get('cup')
+        self._publish_objects()
 
         self.get_logger().info(
-            'Scene Spawned: Red/Green Cubes, Yellow Cylinder, Blue Platform, White Cup.')
+            'Scene Spawned: ' + ', '.join(sorted(self.scene_bodies)) + '.')
+
+    def _publish_objects(self):
+        payload = layout_to_registry(list(self.scene_objects.values()))
+        self.objects_pub.publish(String(data=json.dumps(payload)))
+
+    def _publish_event(self, ok: bool, message: str, label: str | None = None):
+        payload = {'ok': bool(ok), 'message': message}
+        if label is not None:
+            payload['label'] = label
+        self.events_pub.publish(String(data=json.dumps(payload)))
+
+    def _queue_spawn(self, msg):
+        self.pending_scene_commands.append(('spawn', msg.data))
+
+    def _queue_remove(self, msg):
+        self.pending_scene_commands.append(('remove', msg.data))
+
+    def _queue_reset(self, msg):
+        self.pending_scene_commands.append(('reset', msg.data))
+
+    def _queue_get_poses(self, msg):
+        self.pending_scene_commands.append(('get_poses', msg.data))
+
+    def _process_scene_commands(self):
+        while self.pending_scene_commands:
+            kind, raw = self.pending_scene_commands.popleft()
+            if kind == 'spawn':
+                self._handle_spawn(raw)
+            elif kind == 'remove':
+                self._handle_remove(raw)
+            elif kind == 'reset':
+                self._handle_reset()
+            elif kind == 'get_poses':
+                self._handle_get_poses()
+
+    def _handle_spawn(self, raw: str):
+        try:
+            req = json.loads(raw)
+            if not isinstance(req, dict):
+                raise ValueError('expected JSON object')
+            shape = str(req['shape']).strip()
+            color = str(req['color']).strip()
+        except (ValueError, KeyError, TypeError) as e:
+            self._publish_event(False, f'Invalid spawn request: {e}')
+            return
+
+        if shape not in SHAPE_CATALOG:
+            self._publish_event(False, f'Unknown shape {shape!r}.')
+            return
+        if color in RESERVED_COLORS:
+            self._publish_event(False, f'Color {color!r} is reserved for the platform.')
+            return
+        if color in used_colors(list(self.scene_objects.values())):
+            self._publish_event(False, f'Color {color!r} is already in use.')
+            return
+
+        try:
+            spec = make_spawn_spec(shape, color, (0.0, 0.0))
+        except ValueError as e:
+            self._publish_event(False, str(e))
+            return
+
+        existing = list(self.scene_objects.values())
+        pos_req = req.get('position')
+        if pos_req is None:
+            xy = find_free_spawn_position(existing)
+            if xy is None:
+                self._publish_event(False, 'No free reachable spot available on the table.')
+                return
+        else:
+            if not isinstance(pos_req, (list, tuple)) or len(pos_req) != 2:
+                self._publish_event(False, 'position must be [x, y].')
+                return
+            try:
+                xy = (float(pos_req[0]), float(pos_req[1]))
+            except (TypeError, ValueError):
+                self._publish_event(False, 'position must contain numbers.')
+                return
+            ok, reason = is_position_free(xy, existing)
+            if not ok:
+                self._publish_event(False, reason)
+                return
+
+        spec['position'][0] = float(xy[0])
+        spec['position'][1] = float(xy[1])
+        body_id = spawn_object(spec, client_id=self.physics_client)
+        label = spec['label']
+        self.scene_bodies[label] = body_id
+        self.scene_objects[label] = spec
+        self._publish_objects()
+        top_z = spec['position'][2] + object_half_height(spec)
+        msg = (
+            f'Spawned {label} at ({xy[0]:.3f}, {xy[1]:.3f}, {spec["position"][2]:.3f}) '
+            f'top_z={top_z:.3f}.'
+        )
+        self.get_logger().info(msg)
+        self._publish_event(True, msg, label=label)
+
+    def _handle_remove(self, raw: str):
+        try:
+            req = json.loads(raw)
+            if not isinstance(req, dict):
+                raise ValueError('expected JSON object')
+            label = str(req['label']).strip()
+        except (ValueError, KeyError, TypeError) as e:
+            self._publish_event(False, f'Invalid remove request: {e}')
+            return
+
+        if label not in self.scene_objects:
+            self._publish_event(False, f'Unknown object {label!r}.', label=label)
+            return
+        if self.scene_objects[label].get('static'):
+            self._publish_event(False, f'Cannot remove static object {label!r}.', label=label)
+            return
+
+        body_id = self.scene_bodies.pop(label)
+        self.scene_objects.pop(label)
+        p.removeBody(body_id, physicsClientId=self.physics_client)
+        self._publish_objects()
+        msg = f'Removed {label}.'
+        self.get_logger().info(msg)
+        self._publish_event(True, msg, label=label)
+
+    def _handle_reset(self):
+        for body_id in self.scene_bodies.values():
+            p.removeBody(body_id, physicsClientId=self.physics_client)
+        self.scene_bodies.clear()
+        self.scene_objects.clear()
+        self.spawn_scene(layout=DEFAULT_LAYOUT)
+        self._publish_event(True, 'Scene reset to default layout.')
+
+    def _handle_get_poses(self):
+        poses = {}
+        for label, body_id in self.scene_bodies.items():
+            pos, _ = p.getBasePositionAndOrientation(body_id, physicsClientId=self.physics_client)
+            half_h = object_half_height(self.scene_objects[label])
+            poses[label] = {
+                'position': [float(v) for v in pos],
+                'top_z': float(pos[2] + half_h),
+            }
+        self.poses_pub.publish(String(data=json.dumps(poses)))
 
     def joint_callback(self, msg):
         # Expected: 7 arm joints + 2 finger joints, in movable-joint order.
@@ -173,6 +354,7 @@ class VLASimulationNode(Node):
         return Time(nanoseconds=self.step_count * 1_000_000_000 // PHYSICS_HZ)
 
     def step_simulation(self):
+        self._process_scene_commands()
         p.stepSimulation()
         self.step_count += 1
         self.clock_pub.publish(Clock(clock=self.sim_time().to_msg()))

@@ -14,6 +14,35 @@ Demo
 ----
 ![Pick and place simulation](demo.gif)
 
+Run the interactive web demo (live MJPEG camera with detection overlays, natural-language command
+box, scrolling planner log, object spawner, remove/reset controls, and detected-object list):
+
+```bash
+ros2 launch vla_simulation vla_system.launch.py demo:=True            # with PyBullet GUI
+ros2 launch vla_simulation vla_system.launch.py use_gui:=False demo:=True  # headless
+```
+
+Open `http://localhost:8080`. The UI node can also be run standalone (optionally exposing on your
+LAN with `-p host:=0.0.0.0`):
+
+```bash
+ros2 run vla_demo demo_ui_node --ros-args -p host:=127.0.0.1 -p port:=8080
+```
+
+Dynamic scene topics (handled on the simulation physics timer thread):
+- `/sim/objects` (`std_msgs/String`, transient-local depth 1): `{label: {shape, color_rgb, size, static}}`
+- `/sim/spawn` (`std_msgs/String`): `{"shape": "cube"|"cylinder"|"ball", "color": "orange"|"purple"|"cyan"|"pink"|..., "position"?: [x, y]}` (one object per colour; `blue` is reserved for the platform)
+- `/sim/remove` (`std_msgs/String`): `{"label": "<label>"}` (static objects cannot be removed)
+- `/sim/reset` (`std_msgs/String`): resets to `DEFAULT_LAYOUT`
+- `/sim/events` (`std_msgs/String`): `{"ok": bool, "message": str, "label"?: str}`
+
+Scripted demo recorder (resets the scene, spawns an orange cylinder, purple cube, and cyan cube,
+executes three commands via `/user_command`, and writes an MP4 with overlays):
+
+```bash
+ros2 run vla_demo demo_recorder --output /tmp/demo_session.mp4 --frames-dir /tmp/demo_frames
+```
+
 Components
 ----------
 - Simulation: `vla_simulation` runs PyBullet. It publishes the RGB-D camera and joint states, accepts joint
