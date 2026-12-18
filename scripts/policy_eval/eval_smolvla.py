@@ -706,6 +706,12 @@ def main(argv: list[str] | None = None) -> int:
         help=f'Max simulated seconds per episode (default: {DEFAULT_MAX_SIM_SECONDS}).',
     )
     parser.add_argument(
+        '--n-action-steps',
+        type=int,
+        default=None,
+        help='Actions executed per predicted chunk before re-planning (default: checkpoint).',
+    )
+    parser.add_argument(
         '--rename-map',
         default=None,
         help='Optional JSON dict overriding preprocessor rename_map.',
@@ -728,6 +734,10 @@ def main(argv: list[str] | None = None) -> int:
 
     policy, preprocessor, postprocessor = load_smolvla(
         args.checkpoint, device=args.device, rename_map=rename_map)
+    if args.n_action_steps is not None:
+        policy.config.n_action_steps = args.n_action_steps
+        policy.reset()
+    print(f'n_action_steps={policy.config.n_action_steps} chunk_size={policy.config.chunk_size}')
 
     video_dir = Path(args.video_dir) if args.video_dir else None
     episodes: list[dict[str, Any]] = []
