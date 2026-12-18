@@ -1,6 +1,6 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.conditions import LaunchConfigurationEquals
+from launch.conditions import IfCondition, LaunchConfigurationEquals
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -30,9 +30,16 @@ def generate_launch_description():
         description='Testing only: enable /sim/debug/set_pose to inject failures'
     )
 
+    demo_arg = DeclareLaunchArgument(
+        'demo',
+        default_value='False',
+        description='Start the interactive Flask demo UI at http://localhost:8080'
+    )
+
     return LaunchDescription([
         use_gui_arg,
         sim_debug_arg,
+        demo_arg,
         planner_arg,
         model_arg,
         Node(
@@ -72,5 +79,12 @@ def generate_launch_description():
             name='planner_node',
             output='screen',
             parameters=[{'use_sim_time': True}],
+        ),
+        Node(
+            package='vla_demo',
+            executable='demo_ui_node',
+            name='demo_ui_node',
+            output='screen',
+            condition=IfCondition(LaunchConfiguration('demo')),
         ),
     ])
