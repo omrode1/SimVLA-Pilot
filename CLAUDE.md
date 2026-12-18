@@ -65,6 +65,9 @@ vla_ws/src/
                    vlm_planner_node.py  default planner: command -> plan -> runs steps, retries/replans on failure
                    llm_node.py          keyword parser (planner:=keyword; also the VLM fallback)
                    planner_node.py      pick-and-place state machine + IK (one step at a time)
+  vla_demo/        demo_ui_node.py      interactive web demo (Flask, 127.0.0.1:8080): live camera with
+                                        detection overlays, command box, spawn/remove/reset (#10)
+                   demo_recorder.py     scripted demo -> MP4
 scripts/eval_planner.py   offline eval of the VLM planner (14 fixed requests)
 scripts/sim_harness.py    ground-truth eval of pick-and-place/stacking: physics + perception + real
                           PlannerNode in one process on sim time, seeded layouts (see Evaluation)
@@ -84,9 +87,12 @@ scripts/check_joints.py   lists Panda joint indices
 | `/camera/image_raw`, `/camera/depth/image_raw`, `/camera/camera_info` | Image (rgb8 / 32FC1 metres, optical-axis depth), CameraInfo | 640x480, vertical FOV 60° |
 | `/joint_commands`, `/joint_states` | Float64MultiArray | 7 arm joints + 2 finger joints |
 | `/clock` | rosgraph_msgs/Clock | simulated time (240 Hz steps) |
+| `/sim/spawn`, `/sim/remove`, `/sim/reset` | String JSON | `{"shape": cube\|cylinder\|ball, "color", "position"?: [x, y]}`, `{"label"}`, `{}` (#10) |
+| `/sim/objects`, `/sim/events` | String JSON | object registry (transient-local; perception builds its HSV ranges from it), spawn/remove events |
 | `/sim/debug/set_pose` | String JSON | testing only (`sim_debug:=True`): `{"label", "position": [x, y, z]}` teleports an object upright |
 
-Labels: `red_cube`, `green_cube`, `yellow_cylinder`, `cup`, `blue_platform` (static, never picked).
+Spawned objects are labelled `<color>_<shape>` (colours: red, orange, yellow, green, cyan, purple,
+pink; blue is reserved for the platform; one object per colour). Default labels: `red_cube`, `green_cube`, `yellow_cylinder`, `cup`, `blue_platform` (static, never picked).
 
 ## Setup, build, test, run
 
@@ -103,6 +109,7 @@ for p in vla_brain vla_perception vla_simulation; do (cd src/$p && python -m pyt
 
 ros2 launch vla_simulation vla_system.launch.py use_gui:=False            # VLM planner (default)
 ros2 launch vla_simulation vla_system.launch.py planner:=keyword          # no VLM
+ros2 launch vla_simulation vla_system.launch.py demo:=True    # + web demo at http://127.0.0.1:8080
 ros2 topic pub --once /user_command std_msgs/msg/String "{data: 'put the red cube on the platform'}"
 ros2 topic echo /planner/response
 python3 scripts/eval_planner.py -v     # needs Ollama + `ollama pull qwen2.5vl:3b`
@@ -161,6 +168,10 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 - **Fallen-object reference (#5)**: the verifier compares against the object's *first-seen* footprint
   (objects start upright); a retry after knocking an object over must not take the lying footprint as
   normal (that passed a cylinder placed on its side).
+- **Free spot on a large target (#10)**: `choose_place_xy` releases on the part of a large target's top
+  face furthest from objects already standing there (with finger clearance). Releasing everything at
+  the platform centre shoved an earlier object off the platform, unnoticed (each step only verifies its
+  own object). Empty or small targets still give the centre.
 - **Oriented footprint and real heights (#9)**: perception adds `oriented_extent` [long, short] and
   `yaw` (minAreaRect after an IQR fence on the top-surface points); the fallen check compares oriented
   footprints when both are present (the axis-aligned extent missed cylinders tipped at 30-60 deg yaw:
