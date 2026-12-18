@@ -378,6 +378,48 @@ def find_ambiguity(command, steps, detections):
     return None
 
 
+STILL_PLACED_XY_TOL = 0.03   # m, xy tolerance when the target's extent is unknown
+STILL_PLACED_MIN_DZ = 0.01   # m, object top must be this far above the target top
+
+
+def still_in_place(obj, tgt, detections):
+    """Return True if detections show obj resting on tgt (both seen in 3D)."""
+    o, t = detections.get(obj), detections.get(tgt)
+    if not isinstance(o, dict) or not isinstance(t, dict):
+        return False
+    if o.get('position') is None or t.get('position') is None:
+        return False
+    ext = t.get('extent')
+    tol_x = max(ext[0] / 2, STILL_PLACED_XY_TOL) if ext else STILL_PLACED_XY_TOL
+    tol_y = max(ext[1] / 2, STILL_PLACED_XY_TOL) if ext else STILL_PLACED_XY_TOL
+    dx = abs(o['position'][0] - t['position'][0])
+    dy = abs(o['position'][1] - t['position'][1])
+    o_top = o.get('top_z', o['position'][2])
+    t_top = t.get('top_z', t['position'][2])
+    return dx <= tol_x and dy <= tol_y and o_top >= t_top + STILL_PLACED_MIN_DZ
+
+
+def drop_completed_steps(plan, history, detections):
+    """
+    Remove replanned steps that repeat a completed step that is still in place.
+
+    The model sometimes re-plans the whole task from the start. Redoing a step whose
+    result is still visible (red cube still on the platform) wastes time and picks an
+    object off a stack, which the planner's height model does not support. A completed
+    step that was undone (object no longer on its target) is kept.
+    """
+    done = {(a.step.get('object'), a.step.get('target'))
+            for a in history if a.result == 'success'}
+    if not plan.feasible or not done:
+        return plan
+    kept = [st for st in plan.steps
+            if not ((st['object'], st['target']) in done
+                    and still_in_place(st['object'], st['target'], detections))]
+    if len(kept) == len(plan.steps):
+        return plan
+    return Plan(plan.feasible, kept, plan.reply, plan.source)
+
+
 def validate_plan(raw, detections, command=None):
     """Turn raw model output into a Plan, dropping steps that cannot run."""
     pickable, targets = scene_labels(detections)
@@ -432,7 +474,8 @@ class OllamaPlanner:
             return Plan(False, [], 'I do not see any objects I can pick up.')
         messages = build_replan_messages(
             command, history, failed_step, reason_code, reason, detections, image_jpeg)
-        return self._post_chat(messages, detections, command)
+        plan = self._post_chat(messages, detections, command)
+        return drop_completed_steps(plan, history, detections)
 
     def _post_chat(self, messages, detections, command):
         pickable, targets = scene_labels(detections)

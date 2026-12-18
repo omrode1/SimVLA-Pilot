@@ -407,3 +407,43 @@ def test_node_watchdog_fails_when_step_not_acked(vlm_node, monkeypatch):
     vlm_node.watchdog()
     assert vlm_node.busy is False
     assert _responses(vlm_node)[-1]['status'] == 'failed'
+
+
+# ------------------------------------------------------- drop_completed_steps
+
+def _att(obj, tgt, result='success'):
+    from vla_brain.plan_executor import Attempt
+    return Attempt(step(obj, tgt), result)
+
+
+def test_drop_completed_step_still_in_place():
+    from vla_brain.vlm_planner import drop_completed_steps
+    scene = {'red_cube': {'position': [0.40, 0.25, 0.09], 'top_z': 0.09},
+             'blue_platform': {'position': [0.40, 0.25, 0.04], 'top_z': 0.04,
+                               'extent': [0.3, 0.3]},
+             'green_cube': {'position': [0.5, -0.1, 0.05], 'top_z': 0.05}}
+    plan = Plan(True, [step('red_cube', 'blue_platform'), step('green_cube', 'red_cube')])
+    hist = [_att('red_cube', 'blue_platform'), _att('green_cube', 'red_cube', 'failure')]
+    out = drop_completed_steps(plan, hist, scene)
+    assert out.steps == [step('green_cube', 'red_cube')]
+
+
+def test_keep_completed_step_that_was_undone():
+    from vla_brain.vlm_planner import drop_completed_steps
+    # red_cube was knocked back onto the floor: redoing step 1 is right.
+    scene = {'red_cube': {'position': [0.55, -0.2, 0.05], 'top_z': 0.05},
+             'blue_platform': {'position': [0.40, 0.25, 0.04], 'top_z': 0.04,
+                               'extent': [0.3, 0.3]}}
+    plan = Plan(True, [step('red_cube', 'blue_platform')])
+    out = drop_completed_steps(plan, [_att('red_cube', 'blue_platform')], scene)
+    assert out.steps == plan.steps
+
+
+def test_keep_failed_step_even_if_it_looks_placed():
+    from vla_brain.vlm_planner import drop_completed_steps
+    # Only *successful* steps are dropped; a failed one (e.g. fell over) is re-done.
+    scene = {'yellow_cylinder': {'position': [0.40, 0.25, 0.09], 'top_z': 0.09},
+             'blue_platform': {'position': [0.40, 0.25, 0.04], 'top_z': 0.04}}
+    plan = Plan(True, [step('yellow_cylinder', 'blue_platform')])
+    hist = [_att('yellow_cylinder', 'blue_platform', 'failure')]
+    assert drop_completed_steps(plan, hist, scene).steps == plan.steps
