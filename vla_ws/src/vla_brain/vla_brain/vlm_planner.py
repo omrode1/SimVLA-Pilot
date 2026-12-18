@@ -71,6 +71,101 @@ EXAMPLES = [
       'reply': 'I do not see a banana on the table.'}),
 ]
 
+REPLAN_SYSTEM_PROMPT = """You are the task planner for a robot arm working on a tabletop.
+The robot has exactly one skill: pick_and_place(object, target), which picks up one
+object and puts it on top of the target.
+
+You are replanning after a step failed during execution.
+You receive:
+- Objects: the exact list of objects the camera sees right now. Objects marked
+  (static) can be a target but can never be picked up.
+- Poses: current 3D positions and top heights (top_z) of those objects (and maybe the
+  camera image).
+- Original request: what the user originally asked for.
+- Completed steps: steps that already succeeded (do not repeat them unless Poses shows
+  the object is no longer on its target).
+- History: earlier attempts and outcomes.
+- Failed step: the step that just failed and why.
+
+Decide:
+- feasible=true whenever the object and target needed for the remaining work ARE
+  listed in Objects (even if an earlier attempt dropped, missed, or tipped an object).
+  List ALL remaining pick_and_place steps needed to finish Original request: the failed
+  step (if still needed) followed by any later uncompleted steps in execution order.
+- feasible=false with no steps ONLY when a needed object or target is NOT listed in
+  Objects, when asked to pick up a (static) object, or when another skill is needed.
+reply is one short sentence for the user."""
+
+REPLAN_EXAMPLES = [
+    (
+        'put the purple ball on the tray',
+        [{'step': {'action': 'pick_and_place', 'object': 'purple_ball', 'target': 'wooden_tray'},
+          'result': 'failure', 'reason_code': 'dropped',
+          'reason': 'object lost after grasp'}],
+        {'action': 'pick_and_place', 'object': 'purple_ball', 'target': 'wooden_tray'},
+        'dropped',
+        'object lost after grasp',
+        'green_box, orange_box, purple_ball, wooden_tray (static)',
+        'green_box (0.50, 0.15, top_z=0.05), orange_box (0.50, -0.10, top_z=0.05), '
+        'purple_ball (0.48, -0.05, top_z=0.05), wooden_tray (0.40, 0.25, top_z=0.04)',
+        {'feasible': True,
+         'steps': [{'action': 'pick_and_place', 'object': 'purple_ball',
+                    'target': 'wooden_tray'}],
+         'reply': 'Both are visible, so retrying placing the purple ball on the wooden tray.'},
+    ),
+    (
+        'put the purple ball on the tray',
+        [{'step': {'action': 'pick_and_place', 'object': 'purple_ball', 'target': 'wooden_tray'},
+          'result': 'failure', 'reason_code': 'not_found',
+          'reason': 'object not visible'}],
+        {'action': 'pick_and_place', 'object': 'purple_ball', 'target': 'wooden_tray'},
+        'not_found',
+        'object not visible',
+        'green_box, orange_box, wooden_tray (static)',
+        'green_box (0.50, 0.15, top_z=0.05), orange_box (0.50, -0.10, top_z=0.05), '
+        'wooden_tray (0.40, 0.25, top_z=0.04)',
+        {'feasible': False, 'steps': [],
+         'reply': 'I do not see the purple ball in Objects.'},
+    ),
+    (
+        'stack the orange box on the tray, then put the purple ball on the orange box',
+        [{'step': {'action': 'pick_and_place', 'object': 'orange_box', 'target': 'wooden_tray'},
+          'result': 'success'},
+         {'step': {'action': 'pick_and_place', 'object': 'purple_ball', 'target': 'orange_box'},
+          'result': 'failure', 'reason_code': 'off_target',
+          'reason': 'xy off by 3.5 cm'}],
+        {'action': 'pick_and_place', 'object': 'purple_ball', 'target': 'orange_box'},
+        'off_target',
+        'xy off by 3.5 cm',
+        'green_box, orange_box, purple_ball, white_mug, wooden_tray (static)',
+        'green_box (0.50, 0.15, top_z=0.05), orange_box (0.40, 0.25, top_z=0.09), '
+        'purple_ball (0.48, -0.05, top_z=0.05), white_mug (0.55, -0.15, top_z=0.08), '
+        'wooden_tray (0.40, 0.25, top_z=0.04)',
+        {'feasible': True,
+         'steps': [{'action': 'pick_and_place', 'object': 'purple_ball',
+                    'target': 'orange_box'}],
+         'reply': 'Orange box is on the tray; placing the purple ball on the orange box.'},
+    ),
+    (
+        'put the green box on the tray, then put the white mug on the green box',
+        [{'step': {'action': 'pick_and_place', 'object': 'green_box', 'target': 'wooden_tray'},
+          'result': 'failure', 'reason_code': 'fell_over',
+          'reason': 'object fell over (top surface changed shape)'}],
+        {'action': 'pick_and_place', 'object': 'green_box', 'target': 'wooden_tray'},
+        'fell_over',
+        'object fell over (top surface changed shape)',
+        'green_box, orange_box, white_mug, wooden_tray (static)',
+        'green_box (0.42, 0.20, top_z=0.05), orange_box (0.50, -0.10, top_z=0.05), '
+        'white_mug (0.55, -0.15, top_z=0.08), wooden_tray (0.40, 0.25, top_z=0.04)',
+        {'feasible': True,
+         'steps': [{'action': 'pick_and_place', 'object': 'green_box',
+                    'target': 'wooden_tray'},
+                   {'action': 'pick_and_place', 'object': 'white_mug',
+                    'target': 'green_box'}],
+         'reply': 'Re-placing the green box on the wooden tray, then stacking the white mug.'},
+    ),
+]
+
 
 @dataclass
 class Plan:
@@ -85,6 +180,32 @@ def scene_labels(detections):
     labels = sorted(detections)
     pickable = [lbl for lbl in labels if lbl not in STATIC_LABELS]
     return pickable, labels
+
+
+def describe_poses(detections):
+    """Format 3D positions/heights (or 2D pixel fallback) for visible detections."""
+    parts = []
+    for label in sorted(detections):
+        det = detections[label]
+        if isinstance(det, dict):
+            pos = det.get('position')
+            top_z = det.get('top_z')
+            pixel = det.get('pixel')
+            if pos is not None and len(pos) >= 3:
+                z = float(top_z) if top_z is not None else float(pos[2])
+                parts.append(
+                    f'{label} ({float(pos[0]):.2f}, {float(pos[1]):.2f}, top_z={z:.2f})')
+            elif top_z is not None:
+                parts.append(f'{label} (top_z={float(top_z):.2f})')
+            elif pixel is not None and len(pixel) >= 2:
+                parts.append(f'{label} (pixel=[{float(pixel[0]):.0f}, {float(pixel[1]):.0f}])')
+            else:
+                parts.append(label)
+        elif isinstance(det, (list, tuple)) and len(det) >= 2:
+            parts.append(f'{label} (pixel=[{float(det[0]):.0f}, {float(det[1]):.0f}])')
+        else:
+            parts.append(label)
+    return ', '.join(parts)
 
 
 def describe_scene(detections):
@@ -118,6 +239,91 @@ def build_schema(pickable, targets):
         },
         'required': ['feasible', 'steps', 'reply'],
     }
+
+
+def _format_step(step):
+    if not step:
+        return 'none'
+    action = step.get('action', 'pick_and_place')
+    return f'{action}({step.get("object")}, {step.get("target")})'
+
+
+def _attempt_fields(entry):
+    if isinstance(entry, dict):
+        step = entry.get('step') or entry
+        return (step, entry.get('result'), entry.get('reason_code'), entry.get('reason'))
+    return (entry.step, entry.result, entry.reason_code, entry.reason)
+
+
+def _format_replan_prompt(command, history, failed_step, reason_code, reason,
+                          objects_text, poses_text):
+    completed = []
+    history_parts = []
+    for i, entry in enumerate(history or [], start=1):
+        step, result, code, rsn = _attempt_fields(entry)
+        step_str = _format_step(step)
+        if result == 'success':
+            completed.append(step_str)
+        detail = ': '.join(x for x in (code, rsn) if x)
+        suffix = f' ({detail})' if detail else ''
+        history_parts.append(f'{i}. {step_str} -> {result}{suffix}')
+
+    code = reason_code or 'unknown'
+    failure_detail = f'{code}: {reason}' if reason else code
+    return (
+        f'Objects: {objects_text}\n'
+        f'Poses: {poses_text}\n'
+        f'Original request: {command}\n'
+        f'Completed steps: {", ".join(completed) if completed else "none"}\n'
+        f'History: {"; ".join(history_parts) if history_parts else "none"}\n'
+        f'Failed step: {_format_step(failed_step)} ({failure_detail})'
+    )
+
+
+def build_replan_messages(command, history, failed_step, reason_code, reason,
+                          detections, image_jpeg=None):
+    """Build Ollama chat messages to replan the remaining task from the current scene."""
+    messages = [{'role': 'system', 'content': REPLAN_SYSTEM_PROMPT}]
+    for req, hist, f_step, r_code, rsn, obj_text, pos_text, answer in REPLAN_EXAMPLES:
+        messages.append({
+            'role': 'user',
+            'content': _format_replan_prompt(
+                req, hist, f_step, r_code, rsn, obj_text, pos_text),
+        })
+        messages.append({'role': 'assistant', 'content': json.dumps(answer)})
+    user = {
+        'role': 'user',
+        'content': _format_replan_prompt(
+            command, history, failed_step, reason_code, reason,
+            describe_scene(detections), describe_poses(detections)),
+    }
+    if image_jpeg is not None:
+        user['images'] = [base64.b64encode(image_jpeg).decode('ascii')]
+    messages.append(user)
+    return messages
+
+
+def keyword_replan(executor, detections):
+    """
+    Re-issue all remaining steps if every one is still feasible, else None.
+
+    All or nothing: dropping an infeasible step and running the rest would let the
+    executor report 'done' for a task that was only partly carried out.
+    """
+    pickable, targets = scene_labels(detections)
+    pickable_set = set(pickable)
+    target_set = set(targets)
+    kept = []
+    for step in executor.remaining_steps:
+        obj = step.get('object')
+        tgt = step.get('target')
+        if not (step.get('action') in SKILLS
+                and obj in pickable_set
+                and tgt in target_set
+                and obj != tgt):
+            return None
+        kept.append({'action': step['action'], 'object': obj, 'target': tgt})
+    return kept or None
 
 
 def build_messages(command, detections, image_jpeg=None):
@@ -212,14 +418,29 @@ class OllamaPlanner:
 
     def plan(self, command, detections, image_jpeg=None):
         """Ask the model for a plan. Raises requests.RequestException if unreachable."""
-        pickable, targets = scene_labels(detections)
+        pickable, _ = scene_labels(detections)
         if not pickable:
             return Plan(False, [], 'I do not see any objects I can pick up.')
+        return self._post_chat(build_messages(command, detections, image_jpeg),
+                               detections, command)
+
+    def replan(self, command, history, failed_step, reason_code, reason,
+               detections, image_jpeg=None):
+        """Ask the model for remaining steps after failure. Raises on HTTP errors."""
+        pickable, _ = scene_labels(detections)
+        if not pickable:
+            return Plan(False, [], 'I do not see any objects I can pick up.')
+        messages = build_replan_messages(
+            command, history, failed_step, reason_code, reason, detections, image_jpeg)
+        return self._post_chat(messages, detections, command)
+
+    def _post_chat(self, messages, detections, command):
+        pickable, targets = scene_labels(detections)
         response = requests.post(
             f'{self.host}/api/chat',
             json={
                 'model': self.model,
-                'messages': build_messages(command, detections, image_jpeg),
+                'messages': messages,
                 'format': build_schema(pickable, targets),
                 'stream': False,
                 'keep_alive': self.keep_alive,
