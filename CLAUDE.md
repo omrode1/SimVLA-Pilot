@@ -41,14 +41,18 @@ SmolVLA policy later) → verifier. It is a modular pipeline today, not an end-t
 
 ```
 vla_ws/src/
-  vla_simulation/  simulation_node.py   PyBullet scene, RGB-D camera, joint control, publishes /clock
+  vla_simulation/  simulation_node.py   PyBullet physics, RGB-D camera, joint control, publishes /clock
+                   scene.py             the one scene definition (DEFAULT_LAYOUT, random_layout(seed))
                    launch/vla_system.launch.py   whole stack (args: use_gui, planner, model)
-  vla_perception/  perception_node.py   YOLOv8 (COCO cup/bottle/...) + BGR colour thresholds
+  vla_perception/  perception_node.py   YOLOv8 + colour blobs -> 3D top-surface positions (detect_objects)
+                   camera_model.py      the one camera model (matrices, intrinsics, back-projection)
   vla_brain/       vlm_planner.py       ROS-free VLM planning logic (schema, prompt, validation)
                    vlm_planner_node.py  default planner: command -> plan -> runs steps one by one
                    llm_node.py          keyword parser (planner:=keyword; also the VLM fallback)
                    planner_node.py      pick-and-place state machine + IK (one step at a time)
 scripts/eval_planner.py   offline eval of the VLM planner (14 fixed requests)
+scripts/sim_harness.py    ground-truth eval of pick-and-place/stacking: physics + perception + real
+                          PlannerNode in one process on sim time, seeded layouts (see Evaluation)
 scripts/check_joints.py   lists Panda joint indices
 ```
 
@@ -59,8 +63,8 @@ scripts/check_joints.py   lists Panda joint indices
 | `/user_command` | String | free text request |
 | `/planner/response` | String JSON | `{"status": planning\|accepted\|executing\|done\|rejected\|failed\|error\|busy, "message", "command", "steps"?, "source"?}` |
 | `/task_plan` | String JSON | one step `{"action": "pick_and_place", "object": <label>, "target": <label>}` |
-| `/task_status` | String JSON | `{"state", "task", "result"?: success\|failure}` |
-| `/perception/detections` | String JSON | `{label: [u, v]}` pixel centroids |
+| `/task_status` | String JSON | `{"state", "task", "result"?: success\|failure, "reason"?, "placement_error_m"?}` |
+| `/perception/detections` | String JSON | `{label: {"pixel": [u, v], "position": [x, y, top_z] \| null, "top_z", "extent": [dx, dy], "n_points"}}` |
 | `/camera/image_raw`, `/camera/depth/image_raw`, `/camera/camera_info` | Image (rgb8 / 32FC1 metres, optical-axis depth), CameraInfo | 640x480, vertical FOV 60° |
 | `/joint_commands`, `/joint_states` | Float64MultiArray | 7 arm joints + 2 finger joints |
 | `/clock` | rosgraph_msgs/Clock | simulated time (240 Hz steps) |
@@ -86,6 +90,14 @@ ros2 topic pub --once /user_command std_msgs/msg/String "{data: 'put the red cub
 ros2 topic echo /planner/response
 python3 scripts/eval_planner.py -v     # needs Ollama + `ollama pull qwen2.5vl:3b`
 ```
+
+## Evaluation (run before and after any planner/perception/sim change)
+```bash
+python scripts/sim_harness.py --scenario all --layout random --seeds 0-19   # ~15-20 min
+python scripts/sim_harness.py --scenario all --layout random --seeds 0-19 --perception 2d  # pre-#3 baseline
+```
+Reports ground-truth success, the planner's verdict, false successes/failures and placement error.
+**False successes must stay 0.** Report before/after tables in the PR.
 Code style: ament flake8 (single quotes, google import order, max line 99) and pep257 — the tests fail otherwise.
 
 ## Key design decisions (and why) — do not undo without evidence
@@ -103,6 +115,16 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   with the same gains the gripper took ~4 s to close and shoved objects.
 - **RETREATING state** (straight up after release): going straight home dragged placed objects 7–8 cm.
 - **Verification by EMA reset**: detections are re-collected fresh on entering VERIFYING.
+- **3D perception (#3)**: object positions are the centre of the *top surface* (largest colour blob or
+  YOLO box -> depth back-projection -> drop floor -> keep points within 5 mm of the top; xy = midpoint of
+  5th-95th percentiles, which avoids perspective bias). The old pixel-centroid + depth point landed on
+  the camera-facing side face (2-6 cm error) and made stacking fail.
+- **Placement and verification in 3D (#3)**: grasp at object top - 3 cm; release with the held object's
+  bottom 1 cm above the target top (objects assumed picked from the floor: height = top_z). The verifier
+  uses the target pose stored at LOCATING (a stacked object hides its target), checks xy within the
+  target's top face, height, and that the top-surface shape did not change (fallen object, ratio 1.35).
+- **Collision-aware pick yaw (#3)**: depth points around the object (incl. unlabelled ones like the
+  white cup) vs a z-tiered finger/hand footprint; yaw 0 unless blocked, then 90 deg, then a sweep.
 - **VLM planner** (`vlm_planner.py`): Ollama `/api/chat` with a JSON-schema `format` whose enums are
   the *visible* labels. The `object` enum includes static labels on purpose — restricting it made
   the model silently substitute another object; `validate_plan` rejects static/unknown/self-placement.
@@ -116,32 +138,31 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-18 (PR for Phase 0 + VLM planner):
-- Single pick-and-place of red cube / green cube / yellow cylinder onto the platform: 3/3 headless
-  runs succeed (visually confirmed), no state timeouts.
-- VLM planner: 14/14 on `scripts/eval_planner.py` (median ~3.5 s text-only on CPU). Small set and the
-  prompt was tuned on it — treat as a baseline.
-- Two-step plan "red on platform, then green on red" executes end to end via the VLM, **but the stack
-  is wrong** (see Known issues #1).
-- Tests: 71 unit/lint tests pass across the three packages.
+As of 2026-12-18 (issue #3 PR: 3D perception, placement and verification):
+- Harness, random layouts 0-19: single pick-and-place 60/60, stacking 20/20, **0 false successes,
+  0 false failures** (pre-#3 baseline: stacking 0/10 with 10 false successes).
+- ROS end to end: VLM request "red cube on the platform, then green on top" executes both steps and
+  the stack is correct (camera-checked); placement errors 1.2 / 1.5 cm.
+- VLM planner: 14/14 on `scripts/eval_planner.py` (small, prompt tuned on it — a baseline).
+- Tests: 141 unit/lint tests pass (vla_brain 89, vla_perception 26, vla_simulation 26).
 
 ## Known issues / next steps (in priority order)
 
-1. **False success on stacking.** Green landed next to red; verifier passed it (pixel threshold
-   100 px is for the big platform). Root cause: object positions come from colour-mask pixel
-   centroids, biased toward the camera-facing side face (platform x off by ~4.6 cm; cubes ~1 cm) and
-   depth at that pixel hits the side face (too low). Fix: 3D positions from depth (top-surface
-   points/mask→point cloud), a 3D verifier (object above target top, xy within target extent), and
-   per-target thresholds.
+1. Fallen-object check uses world-axis-aligned top-surface extents: a cylinder that falls at ~45 deg
+   yaw could look upright. Fix: oriented extents (PCA) in perception. Object height assumes the object
+   is picked from the floor (re-stacking a stacked object would get the wrong height).
 2. Ollama installed as a **snap** cannot see CUDA → model runs 100% on CPU (~30 s per plan with
    image). Fix: official Ollama installer (needs sudo). Check with `ollama ps` (PROCESSOR column).
-3. Perception: whole-image colour centroids (no blobs, merges same-colour objects); YOLO only finds
-   COCO classes. Next: open-vocabulary detection (OWLv2 / Grounding-DINO) + depth.
+3. Perception: colour thresholds for the primitives (largest blob per colour, so only one object per
+   colour); YOLO only finds COCO classes and the harness runs without YOLO (cup invisible there).
+   Next: open-vocabulary detection (OWLv2 / Grounding-DINO).
 4. Interfaces are JSON-in-String and `/joint_states` is Float64MultiArray (not sensor_msgs/JointState);
    no TF tree; camera parameters are duplicated in sim and planner. Phase 1: typed msgs/action, TF, YAML params.
 5. Nodes take >10 s to exit on SIGINT.
-6. `agy --mode auto` fails on the owner's laptop (AppArmor blocks unprivileged user namespaces).
+6. `agy --mode auto` fails on the owner's laptop (AppArmor blocks unprivileged user namespaces);
+   default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
+7. No replanning: a failed step stops the plan; the VLM does not retry or replan.
 
-Roadmap after that: VLM verifier/replanning → LeRobot data engine (randomised scenes, scripted
+Roadmap after that: Ollama on GPU → VLM replanning on step failure → LeRobot data engine (randomised scenes, scripted
 expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
 scripted baseline.
