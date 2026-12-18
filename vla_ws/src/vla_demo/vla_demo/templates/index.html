@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SimVLA-Pilot Demo</title>
+  <style>
+    :root {
+      --bg: #0f1218;
+      --panel: #171c26;
+      --panel-2: #1f2633;
+      --border: #2c3547;
+      --text: #e6ecf5;
+      --muted: #8f9bb3;
+      --accent: #4c9aff;
+      --ok: #2ecc71;
+      --warn: #f1c40f;
+      --err: #e74c3c;
+      --info: #5dade2;
+      --busy: #a569bd;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 20px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    header h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: 0.2px;
+    }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .badge.live { color: var(--ok); border-color: rgba(46, 204, 113, 0.4); }
+    main {
+      display: grid;
+      grid-template-columns: minmax(480px, 1.4fr) minmax(320px, 1fr);
+      gap: 16px;
+      padding: 16px 20px;
+      max-width: 1400px;
+      margin: 0 auto;
+    }
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 16px;
+    }
+    .card h2 {
+      margin: 0 0 10px 0;
+      font-size: 13px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--muted);
+    }
+    .camera-wrap {
+      position: relative;
+      background: #080a0e;
+      border-radius: 8px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      aspect-ratio: 4 / 3;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .camera-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    input[type="text"], select {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 14px;
+      outline: none;
+    }
+    input[type="text"]:focus, select:focus { border-color: var(--accent); }
+    #cmd-input { flex: 1; min-width: 200px; }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary {
+      background: var(--accent);
+      color: #081220;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+    button.danger {
+      border-color: rgba(231, 76, 60, 0.5);
+      color: #ff8a80;
+    }
+    button.small { padding: 4px 8px; font-size: 12px; }
+    .log {
+      max-height: 290px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .log-entry {
+      background: var(--panel-2);
+      border-left: 3px solid var(--muted);
+      border-radius: 4px;
+      padding: 8px 10px;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .log-entry .meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+    .log-entry .status { font-weight: 700; text-transform: uppercase; }
+    .st-done { border-left-color: var(--ok); }
+    .st-done .status { color: var(--ok); }
+    .st-accepted, .st-executing { border-left-color: var(--info); }
+    .st-accepted .status, .st-executing .status { color: var(--info); }
+    .st-planning, .st-replanning { border-left-color: var(--warn); }
+    .st-planning .status, .st-replanning .status { color: var(--warn); }
+    .st-busy { border-left-color: var(--busy); }
+    .st-busy .status { color: var(--busy); }
+    .st-rejected, .st-failed, .st-error { border-left-color: var(--err); }
+    .st-rejected .status, .st-failed .status, .st-error .status { color: var(--err); }
+    .obj-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 240px;
+      overflow-y: auto;
+    }
+    .obj-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 10px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .obj-left { display: flex; align-items: center; gap: 8px; }
+    .swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      flex-shrink: 0;
+    }
+    .coords { color: var(--muted); font-family: monospace; font-size: 12px; }
+    .event-bar {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      min-height: 18px;
+    }
+    .event-bar.ok { color: var(--ok); }
+    .event-bar.err { color: var(--err); }
+    .empty { color: var(--muted); font-style: italic; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>SimVLA-Pilot Interactive Demo</h1>
+    <span id="conn-badge" class="badge">Connecting...</span>
+  </header>
+
+  <main>
+    <section>
+      <div class="card">
+        <h2>Live Camera + Detections</h2>
+        <div class="camera-wrap">
+          <img id="camera-img" src="/video_feed" alt="Live camera stream">
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Natural Language Command</h2>
+        <form id="cmd-form" class="row">
+          <input id="cmd-input" type="text" placeholder="e.g. put the red cube on the blue platform" required>
+          <button type="submit" class="primary">Send</button>
+        </form>
+        <div class="row" style="margin-top:8px;">
+          <button type="button" class="small preset" data-cmd="put the red cube on the blue platform">Red on platform</button>
+          <button type="button" class="small preset" data-cmd="put the orange cylinder on the blue platform">Orange cyl on platform</button>
+          <button type="button" class="small preset" data-cmd="stack the purple cube on the cyan cube">Stack purple on cyan</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <div class="card">
+        <h2>Spawn Objects</h2>
+        <div class="row">
+          <select id="spawn-shape" aria-label="Shape"></select>
+          <select id="spawn-color" aria-label="Colour"></select>
+          <button id="btn-spawn" type="button" class="primary">Random spot</button>
+          <button id="btn-reset" type="button" class="danger">Reset scene</button>
+        </div>
+        <div id="event-bar" class="event-bar"></div>
+      </div>
+
+      <div class="card">
+        <h2>Detected Objects</h2>
+        <div id="obj-list" class="obj-list"><div class="empty">Waiting for detections...</div></div>
+      </div>
+
+      <div class="card">
+        <h2>Planner Responses</h2>
+        <div id="resp-log" class="log"><div class="empty">No planner responses yet.</div></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const eventBar = document.getElementById('event-bar');
+    const objList = document.getElementById('obj-list');
+    const respLog = document.getElementById('resp-log');
+    const shapeSel = document.getElementById('spawn-shape');
+    const colorSel = document.getElementById('spawn-color');
+    const badge = document.getElementById('conn-badge');
+    let catalogLoaded = false;
+    let lastEventCount = 0;
+
+    function showEvent(text, ok) {
+      eventBar.textContent = text;
+      eventBar.className = 'event-bar ' + (ok === true ? 'ok' : ok === false ? 'err' : '');
+    }
+
+    function rgbCss(rgb) {
+      if (!rgb || rgb.length < 3) return '#888';
+      const r = Math.round((rgb[0] <= 1 ? rgb[0] * 255 : rgb[0]));
+      const g = Math.round((rgb[1] <= 1 ? rgb[1] * 255 : rgb[1]));
+      const b = Math.round((rgb[2] <= 1 ? rgb[2] * 255 : rgb[2]));
+      return `rgb(${r},${g},${b})`;
+    }
+
+    async function postJson(url, body) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body || {}),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showEvent(data.message || 'Request failed', false);
+      }
+      return {ok: res.ok, data};
+    }
+
+    document.getElementById('cmd-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const input = document.getElementById('cmd-input');
+      const cmd = input.value.trim();
+      if (!cmd) return;
+      const {ok, data} = await postJson('/api/command', {command: cmd});
+      if (ok) {
+        showEvent(`Sent: "${cmd}"`, true);
+        input.value = '';
+      }
+    });
+
+    document.querySelectorAll('.preset').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const cmd = btn.getAttribute('data-cmd');
+        document.getElementById('cmd-input').value = cmd;
+        const {ok} = await postJson('/api/command', {command: cmd});
+        if (ok) showEvent(`Sent: "${cmd}"`, true);
+      });
+    });
+
+    document.getElementById('btn-spawn').addEventListener('click', async () => {
+      const shape = shapeSel.value;
+      const color = colorSel.value;
+      const {ok} = await postJson('/api/spawn', {shape, color});
+      if (ok) showEvent(`Requested spawn: ${color}_${shape}`, null);
+    });
+
+    document.getElementById('btn-reset').addEventListener('click', async () => {
+      const {ok} = await postJson('/api/reset', {});
+      if (ok) showEvent('Requested scene reset', null);
+    });
+
+    async function removeObject(label) {
+      const {ok} = await postJson('/api/remove', {label});
+      if (ok) showEvent(`Requested remove: ${label}`, null);
+    }
+
+    function populateCatalog(catalog) {
+      if (catalogLoaded || !catalog) return;
+      (catalog.shapes || []).forEach((s) => {
+        const opt = document.createElement('option');
+        opt.value = s;
+        opt.textContent = s;
+        shapeSel.appendChild(opt);
+      });
+      (catalog.colors || []).forEach((c) => {
+        const opt = document.createElement('option');
+        opt.value = c;
+        opt.textContent = c;
+        colorSel.appendChild(opt);
+      });
+      catalogLoaded = true;
+    }
+
+    function renderObjects(objects, detections) {
+      const labels = Array.from(new Set([
+        ...Object.keys(objects || {}),
+        ...Object.keys(detections || {}),
+      ])).sort();
+      if (labels.length === 0) {
+        objList.innerHTML = '<div class="empty">No objects detected yet.</div>';
+        return;
+      }
+      objList.innerHTML = '';
+      labels.forEach((label) => {
+        const meta = (objects || {})[label] || {};
+        const det = (detections || {})[label];
+        const row = document.createElement('div');
+        row.className = 'obj-item';
+
+        const left = document.createElement('div');
+        left.className = 'obj-left';
+        const sw = document.createElement('span');
+        sw.className = 'swatch';
+        sw.style.background = rgbCss(meta.color_rgb);
+        left.appendChild(sw);
+        const name = document.createElement('span');
+        name.textContent = label + (meta.static ? ' (static)' : '');
+        left.appendChild(name);
+
+        const right = document.createElement('div');
+        right.className = 'row';
+        const coords = document.createElement('span');
+        coords.className = 'coords';
+        if (det && Array.isArray(det.position)) {
+          coords.textContent = `(${det.position[0].toFixed(2)}, ${det.position[1].toFixed(2)}, ${det.position[2].toFixed(2)})`;
+        } else {
+          coords.textContent = det ? '2D only' : 'unseen';
+        }
+        right.appendChild(coords);
+
+        if (meta && !meta.static && label in (objects || {})) {
+          const rm = document.createElement('button');
+          rm.type = 'button';
+          rm.className = 'small danger';
+          rm.textContent = 'Remove';
+          rm.addEventListener('click', () => removeObject(label));
+          right.appendChild(rm);
+        }
+
+        row.appendChild(left);
+        row.appendChild(right);
+        objList.appendChild(row);
+      });
+    }
+
+    function renderResponses(responses) {
+      if (!responses || responses.length === 0) {
+        respLog.innerHTML = '<div class="empty">No planner responses yet.</div>';
+        return;
+      }
+      respLog.innerHTML = '';
+      responses.slice().reverse().forEach((entry) => {
+        const st = (entry.status || 'unknown').toLowerCase();
+        const div = document.createElement('div');
+        div.className = `log-entry st-${st}`;
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        const stSpan = document.createElement('span');
+        stSpan.className = 'status';
+        stSpan.textContent = st;
+        const tsSpan = document.createElement('span');
+        tsSpan.textContent = entry.time || '';
+        meta.appendChild(stSpan);
+        meta.appendChild(tsSpan);
+        const msg = document.createElement('div');
+        msg.textContent = entry.message || '';
+        div.appendChild(meta);
+        div.appendChild(msg);
+        if (entry.command) {
+          const cmd = document.createElement('div');
+          cmd.className = 'coords';
+          cmd.textContent = `> ${entry.command}`;
+          div.appendChild(cmd);
+        }
+        respLog.appendChild(div);
+      });
+    }
+
+    async function pollState() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) throw new Error('bad status');
+        const state = await res.json();
+        populateCatalog(state.catalog);
+        renderObjects(state.objects, state.detections);
+        renderResponses(state.responses);
+        badge.textContent = state.has_image ? 'Live' : 'No camera';
+        badge.className = 'badge' + (state.has_image ? ' live' : '');
+        const evs = state.events || [];
+        if (evs.length > 0 && evs.length !== lastEventCount) {
+          const latest = evs[evs.length - 1];
+          showEvent(latest.message || JSON.stringify(latest), Boolean(latest.ok));
+          lastEventCount = evs.length;
+        }
+      } catch (_err) {
+        badge.textContent = 'Disconnected';
+        badge.className = 'badge';
+      }
+    }
+
+    pollState();
+    setInterval(pollState, 500);
+  </script>
+</body>
+</html>

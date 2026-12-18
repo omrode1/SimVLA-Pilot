@@ -333,6 +333,56 @@ def check_placement_with_code(obj_pos, obj_top_z, target_pos, target_extent, obj
     return 'success', 'object on target', err, None
 
 
+PLACE_FREE_MIN_RATIO = 2.0   # target top must be this many object widths wide to pick a spot
+PLACE_FINGER_CLEARANCE = 0.03  # m, extra gap to neighbours for the open fingers
+PLACE_EDGE_MARGIN = 0.01     # m, keep the object this far inside the target's top face
+PLACE_GRID = 9               # candidate spots per axis on the target's top face
+
+
+def choose_place_xy(target_pos, target_extent, obj_extent, detections, exclude=()):
+    """
+    Pick where on a large target's top face to put the object.
+
+    Objects already standing on the target (inside its top face and higher than its top)
+    are kept clear of; the spot furthest from them wins, ties go to the centre. Small
+    targets (stacking on a cube) and an empty target give the target's centre.
+    """
+    centre = [float(target_pos[0]), float(target_pos[1])]
+    if target_extent is None or obj_extent is None:
+        return centre
+    obj_r = max(float(e) for e in obj_extent[:2]) / 2.0
+    half = [float(e) / 2.0 for e in target_extent[:2]]
+    if min(half) * 2.0 < PLACE_FREE_MIN_RATIO * 2.0 * obj_r:
+        return centre
+    occupants = []
+    for label, det in detections.items():
+        if label in exclude or det is None or det.get('position') is None:
+            continue
+        x, y = det['position'][:2]
+        top = det.get('top_z', det['position'][2] if len(det['position']) > 2 else None)
+        if top is None or top <= target_pos[2] + 0.01:
+            continue
+        if abs(x - centre[0]) > half[0] or abs(y - centre[1]) > half[1]:
+            continue
+        ext = det.get('extent') or [0.05, 0.05]
+        occupants.append((float(x), float(y), max(float(e) for e in ext[:2]) / 2.0))
+    if not occupants:
+        return centre
+    inset = [h - obj_r - PLACE_EDGE_MARGIN for h in half]
+    if min(inset) <= 0:
+        return centre
+    best, best_score = centre, -np.inf
+    for gx in np.linspace(-inset[0], inset[0], PLACE_GRID):
+        for gy in np.linspace(-inset[1], inset[1], PLACE_GRID):
+            x, y = centre[0] + gx, centre[1] + gy
+            gap = min(np.hypot(x - ox, y - oy) - orad - obj_r for ox, oy, orad in occupants)
+            # Enough gap is enough: beyond it prefer spots nearer the centre.
+            score = min(gap, PLACE_FINGER_CLEARANCE + 0.02) - 0.1 * np.hypot(gx, gy)
+            if score > best_score:
+                best, best_score = [float(x), float(y)], score
+    return best
+
+
 def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height,
                     obj_extent=None, expected_extent=None,
                     obj_oriented_extent=None, expected_oriented_extent=None):
@@ -376,6 +426,7 @@ class PlannerNode(Node):
         self.current_task = None
         self.object_pos = None   # grasp target [x, y, z]
         self.target_pos = None   # target top-surface centre [x, y, top_z]
+        self.place_xy = None     # where on the target to release (free spot on a large target)
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None  # [dx, dy] top-surface extent stored at LOCATING
         self.reference_extent = None  # first-seen extent of the object (fallen-object check)
@@ -480,6 +531,7 @@ class PlannerNode(Node):
         self.current_task = task
         self.object_pos = None
         self.target_pos = None
+        self.place_xy = None
         self.object_height = DEFAULT_OBJECT_HEIGHT
         self.object_extent = None
         self.reference_extent = None
@@ -585,11 +637,17 @@ class PlannerNode(Node):
                 obj_extent=self.object_extent,
                 pick_z=self.object_pos[2])
             self.pick_yaw = self._best_pick_yaw(self.object_pos, desired_yaw)
+            self.place_xy = list(self.target_pos[:2])
+            if self.target_info.get('source') == '3d':
+                self.place_xy = choose_place_xy(
+                    self.target_pos, self.target_info.get('extent'), self.object_extent,
+                    all_dets, exclude=(obj_name, tgt_name))
             self.get_logger().info(
                 f'Located {obj_name} (height {self.object_height:.3f}, '
                 f'yaw {np.degrees(self.pick_yaw):.0f} deg) grasp at '
                 f'{np.round(self.object_pos, 3).tolist()}, {tgt_name} top at '
-                f'{np.round(self.target_pos, 3).tolist()} ({self.target_info["source"]})')
+                f'{np.round(self.target_pos, 3).tolist()} ({self.target_info["source"]}), '
+                f'place at {np.round(self.place_xy, 3).tolist()}')
             self.set_state('MOVING_TO_PICK')
 
     def verify(self, detections):
@@ -706,10 +764,11 @@ class PlannerNode(Node):
             return [self.object_pos[0], self.object_pos[1], HOVER_Z]
         if key == 'pick':
             return list(self.object_pos)
+        place_xy = self.place_xy or self.target_pos[:2]
         if key == 'place_hover':
-            return [self.target_pos[0], self.target_pos[1], HOVER_Z]
+            return [place_xy[0], place_xy[1], HOVER_Z]
         if key == 'place':
-            return [self.target_pos[0], self.target_pos[1],
+            return [place_xy[0], place_xy[1],
                     place_z(self.target_pos[2], self.object_height)]
         return list(HOME_POS)
 
