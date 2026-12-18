@@ -43,6 +43,7 @@ NUM_ARM_JOINTS = 7
 FINGER_OPEN_TARGET = 0.04
 FINGER_CLOSE_TARGET = 0.0
 GRIPPER_CLOSE_THRESHOLD = 0.5
+REACH_XY_M = 0.03  # gripper within this xy distance of the commanded object counts as reached
 GRIPPER_OPEN_WIDTH_THRESHOLD = 0.05  # sum of two finger joints
 
 # Copied from scripts/datagen/generate_demos.py for identical cameras and timing.
@@ -546,6 +547,12 @@ def run_episode(
     states_log: list[np.ndarray] = []
     early_stop = False
     hold_count = 0
+    # Diagnostics: how close the gripper got, how high the object went, whether it ever closed.
+    min_ee_obj = float('inf')
+    min_ee_obj_xy = float('inf')
+    obj_z0 = None
+    max_obj_lift = 0.0
+    gripper_closed_steps = 0
     wall_t0 = time.monotonic()
 
     try:
@@ -576,7 +583,14 @@ def run_episode(
                 frames_rgb.append(_render_video_frame(
                     front_rgb, wrist_rgb, task['instruction'], sim_time, gt['gt_success']))
 
-            ee_dist = float(np.linalg.norm(sim.ee_position() - np.asarray(gt['object_pos'])))
+            ee_pos = sim.ee_position()
+            obj_pos = np.asarray(gt['object_pos'])
+            ee_dist = float(np.linalg.norm(ee_pos - obj_pos))
+            min_ee_obj = min(min_ee_obj, ee_dist)
+            min_ee_obj_xy = min(min_ee_obj_xy, float(np.linalg.norm(ee_pos[:2] - obj_pos[:2])))
+            obj_z0 = float(obj_pos[2]) if obj_z0 is None else obj_z0
+            max_obj_lift = max(max_obj_lift, float(obj_pos[2]) - obj_z0)
+            gripper_closed_steps += int(float(action[NUM_ARM_JOINTS]) >= GRIPPER_CLOSE_THRESHOLD)
             released = (
                 float(action[NUM_ARM_JOINTS]) < GRIPPER_CLOSE_THRESHOLD
                 and float(state[NUM_ARM_JOINTS]) > GRIPPER_OPEN_WIDTH_THRESHOLD
@@ -612,6 +626,11 @@ def run_episode(
         'wall_time': float(wall_s),
         'policy_steps': int(len(actions_log)),
         'early_stop': bool(early_stop),
+        'min_ee_object_dist': min_ee_obj,
+        'min_ee_object_xy': min_ee_obj_xy,
+        'max_object_lift': max_obj_lift,
+        'object_lifted': bool(max_obj_lift > 0.03),
+        'gripper_closed_steps': int(gripper_closed_steps),
         'video_path': saved_video,
         'action_min': [float(v) for v in actions_arr.min(axis=0)] if len(actions_arr) else [],
         'action_max': [float(v) for v in actions_arr.max(axis=0)] if len(actions_arr) else [],
@@ -637,6 +656,11 @@ def summarize_results(episodes: list[dict[str, Any]]) -> dict[str, Any]:
             'success_pct': (100.0 * ok / n) if n else 0.0,
             'mean_sim_time_s': round(mean_sim, 2),
             'mean_wall_time_s': round(mean_wall, 2),
+            # Partial progress: gripper within 3 cm (xy) of the right object, object lifted.
+            'reached': sum(1 for ep in items if ep.get('min_ee_object_xy', 1.0) < REACH_XY_M),
+            'lifted': sum(1 for ep in items if ep.get('object_lifted')),
+            'median_min_ee_object_m': round(float(np.median(
+                [ep.get('min_ee_object_dist', np.nan) for ep in items])), 3) if n else 0.0,
         }
 
     return {
@@ -648,21 +672,24 @@ def summarize_results(episodes: list[dict[str, Any]]) -> dict[str, Any]:
 def format_summary_table(summary: dict[str, Any]) -> str:
     """Format a plain-text summary table for console output."""
     lines = [
-        f"{'group':<12} {'n':>4} {'ok':>4} {'success%':>9} {'sim_s':>7} {'wall_s':>7}",
-        '-' * 48,
+        f"{'group':<12} {'n':>4} {'ok':>4} {'success%':>9} {'sim_s':>7} {'wall_s':>7}"
+        f" {'reached':>7} {'lifted':>6} {'minEE_m':>7}",
+        '-' * 71,
     ]
     for name, row in summary['by_task_type'].items():
         lines.append(
             f"{name:<12} {row['n']:>4d} {row['success']:>4d} "
             f"{row['success_pct']:>8.1f}% {row['mean_sim_time_s']:>7.1f} "
-            f"{row['mean_wall_time_s']:>7.1f}"
+            f"{row['mean_wall_time_s']:>7.1f} {row['reached']:>7d} {row['lifted']:>6d} "
+            f"{row['median_min_ee_object_m']:>7.3f}"
         )
     ov = summary['overall']
-    lines.append('-' * 48)
+    lines.append('-' * 71)
     lines.append(
         f"{'overall':<12} {ov['n']:>4d} {ov['success']:>4d} "
         f"{ov['success_pct']:>8.1f}% {ov['mean_sim_time_s']:>7.1f} "
-        f"{ov['mean_wall_time_s']:>7.1f}"
+        f"{ov['mean_wall_time_s']:>7.1f} {ov['reached']:>7d} {ov['lifted']:>6d} "
+        f"{ov['median_min_ee_object_m']:>7.3f}"
     )
     return '\n'.join(lines)
 
