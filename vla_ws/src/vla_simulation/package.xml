@@ -3,14 +3,24 @@
 <package format="3">
   <name>vla_simulation</name>
   <version>0.1.0</version>
-  <description>VLA Project Simulation Node using PyBullet</description>
+  <description>VLA simulation: PyBullet Franka Panda tabletop scene with RGB-D camera, joint state publishing and joint command interface; includes the full-system launch file.</description>
   <maintainer email="omrode.34@gmail.com">omrode</maintainer>
   <license>MIT</license>
 
+  <!-- pybullet and ultralytics are not rosdep keys: install them with
+       pip install -r requirements.txt (see README). -->
   <depend>rclpy</depend>
   <depend>sensor_msgs</depend>
-  <depend>cv_bridge</depend>
   <depend>std_msgs</depend>
+  <depend>rosgraph_msgs</depend>
+  <depend>cv_bridge</depend>
+  <exec_depend>python3-numpy</exec_depend>
+
+  <!-- vla_system.launch.py starts nodes from these packages -->
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>vla_perception</exec_depend>
+  <exec_depend>vla_brain</exec_depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
