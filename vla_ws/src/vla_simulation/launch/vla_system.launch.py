@@ -24,8 +24,15 @@ def generate_launch_description():
         description='Ollama model used by the VLM planner'
     )
 
+    sim_debug_arg = DeclareLaunchArgument(
+        'sim_debug',
+        default_value='False',
+        description='Testing only: enable /sim/debug/set_pose to inject failures'
+    )
+
     return LaunchDescription([
         use_gui_arg,
+        sim_debug_arg,
         planner_arg,
         model_arg,
         Node(
@@ -33,7 +40,8 @@ def generate_launch_description():
             executable='simulation_node',
             name='simulation_node',
             output='screen',
-            parameters=[{'use_gui': LaunchConfiguration('use_gui')}]
+            parameters=[{'use_gui': LaunchConfiguration('use_gui'),
+                         'debug_topics': LaunchConfiguration('sim_debug')}]
         ),
         Node(
             package='vla_perception',

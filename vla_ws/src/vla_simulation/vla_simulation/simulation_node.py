@@ -1,5 +1,7 @@
 """PyBullet simulation node: Franka Panda, tabletop scene and a fixed RGB-D camera."""
 
+import json
+
 from cv_bridge import CvBridge
 import numpy as np
 import pybullet as p
@@ -9,7 +11,7 @@ from rclpy.node import Node
 from rclpy.time import Time
 from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Float64MultiArray, String
 
 from vla_simulation.scene import DEFAULT_LAYOUT, random_layout, spawn_scene
 
@@ -46,6 +48,9 @@ class VLASimulationNode(Node):
         self.use_gui = self.get_parameter('use_gui').get_parameter_value().bool_value
         self.declare_parameter('scene_seed', -1)
         self.scene_seed = self.get_parameter('scene_seed').get_parameter_value().integer_value
+        # Testing only: lets an end-to-end test inject failures by moving objects.
+        self.declare_parameter('debug_topics', False)
+        self.debug_topics = self.get_parameter('debug_topics').get_parameter_value().bool_value
 
         self.physics_client = p.connect(p.GUI if self.use_gui else p.DIRECT)
         p.setAdditionalSearchPath(pybullet_data.getDataPath())
@@ -72,6 +77,9 @@ class VLASimulationNode(Node):
         self.joint_sub = self.create_subscription(
             Float64MultiArray, '/joint_commands', self.joint_callback, 10)
         self.joint_pub = self.create_publisher(Float64MultiArray, '/joint_states', 10)
+        if self.debug_topics:
+            self.create_subscription(String, '/sim/debug/set_pose', self.set_pose_callback, 10)
+            self.get_logger().warn('Debug topic /sim/debug/set_pose enabled (testing only).')
 
         # The simulator owns time: it publishes /clock, and the other nodes run with
         # use_sim_time, so their timing is right however fast the physics runs.
@@ -147,6 +155,19 @@ class VLASimulationNode(Node):
                 positionGains=[FINGER_POSITION_GAIN] * n_fingers,
                 velocityGains=[FINGER_VELOCITY_GAIN] * n_fingers,
             )
+
+    def set_pose_callback(self, msg):
+        """Teleport an object upright to {"label", "position": [x, y, z]} (testing only)."""
+        try:
+            req = json.loads(msg.data)
+            body = self.scene_bodies[req['label']]
+            pos = [float(v) for v in req['position'][:3]]
+        except (ValueError, KeyError, TypeError) as e:
+            self.get_logger().error(f'Bad /sim/debug/set_pose request {msg.data!r}: {e}')
+            return
+        p.resetBasePositionAndOrientation(body, pos, [0, 0, 0, 1])
+        p.resetBaseVelocity(body, [0, 0, 0], [0, 0, 0])
+        self.get_logger().warn(f'Debug: moved {req["label"]} to {pos}')
 
     def sim_time(self):
         return Time(nanoseconds=self.step_count * 1_000_000_000 // PHYSICS_HZ)
