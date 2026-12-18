@@ -1,0 +1,147 @@
+# CLAUDE.md — SimVLA-Pilot
+
+Project memory for coding agents. Read it fully before doing anything. Keep it current: every PR
+that changes behaviour, decisions or status must update the relevant section here (especially
+**Status** and **Known issues**), so an agent on another machine can pick up where the last one stopped.
+
+## Workflow rules (mandatory)
+
+1. **Every change goes through issue → branch → PR.** No direct commits to `main`.
+   - Open a GitHub issue first (`gh issue create`) describing the problem/goal.
+   - Branch from up-to-date `main`: `<type>/<issue-number>-<short-slug>` (e.g. `fix/12-stacking-verify`).
+   - Open a PR that references the issue (`Closes #N`).
+2. **Never merge a PR yourself unless the owner explicitly says "approve merge"** for that PR.
+   Approval for one PR does not carry over to another. Until then, keep pushing fixes to the branch.
+3. **Identity: everything is authored and pushed as GitHub user `omrode1` only.**
+   - No `Co-Authored-By`, `Claude-Session`, "Generated with" or any other attribution trailer in
+     commits, PR bodies or issues. No other GitHub account may author, commit or push here.
+   - Repo-local setup on a new machine (do not change the global git config):
+     ```bash
+     git config --local user.name "om rode"
+     git config --local user.email "omrode.34@gmail.com"     # maps to omrode1 on GitHub
+     git config --local credential.https://github.com.helper ""
+     git config --local --add credential.https://github.com.helper '!gh auth git-credential'
+     git remote set-url origin https://omrode1@github.com/omrode1/SimVLA-Pilot.git
+     gh auth switch -u omrode1 && gh api user --jq .login    # must print omrode1
+     ```
+   - Check `git config user.email` and `gh api user --jq .login` before every commit/push.
+4. Run the tests (below) before every commit that touches code; all must pass.
+5. Delegated/parallel work: the owner prefers the `agy` CLI (`agy -p "<brief>" --mode auto`) over
+   built-in subagents. Scope each brief to specific files and review every diff before committing.
+
+## What this is
+
+ROS 2 Jazzy + PyBullet sandbox: a Franka Panda on a tabletop that takes a natural-language request
+("put the red cube on the platform, then stack the green one on it") and executes it.
+**Goal:** a real "prompt in → robot does the task" system. Chosen architecture (decided 2026-12-18):
+hierarchical — **local VLM planner** → skill executor (scripted pick-and-place now; a fine-tuned
+SmolVLA policy later) → verifier. It is a modular pipeline today, not an end-to-end learned VLA.
+
+## Layout
+
+```
+vla_ws/src/
+  vla_simulation/  simulation_node.py   PyBullet scene, RGB-D camera, joint control, publishes /clock
+                   launch/vla_system.launch.py   whole stack (args: use_gui, planner, model)
+  vla_perception/  perception_node.py   YOLOv8 (COCO cup/bottle/...) + BGR colour thresholds
+  vla_brain/       vlm_planner.py       ROS-free VLM planning logic (schema, prompt, validation)
+                   vlm_planner_node.py  default planner: command -> plan -> runs steps one by one
+                   llm_node.py          keyword parser (planner:=keyword; also the VLM fallback)
+                   planner_node.py      pick-and-place state machine + IK (one step at a time)
+scripts/eval_planner.py   offline eval of the VLM planner (14 fixed requests)
+scripts/check_joints.py   lists Panda joint indices
+```
+
+## Topics and message formats
+
+| Topic | Type | Content |
+|---|---|---|
+| `/user_command` | String | free text request |
+| `/planner/response` | String JSON | `{"status": planning\|accepted\|executing\|done\|rejected\|failed\|error\|busy, "message", "command", "steps"?, "source"?}` |
+| `/task_plan` | String JSON | one step `{"action": "pick_and_place", "object": <label>, "target": <label>}` |
+| `/task_status` | String JSON | `{"state", "task", "result"?: success\|failure}` |
+| `/perception/detections` | String JSON | `{label: [u, v]}` pixel centroids |
+| `/camera/image_raw`, `/camera/depth/image_raw`, `/camera/camera_info` | Image (rgb8 / 32FC1 metres, optical-axis depth), CameraInfo | 640x480, vertical FOV 60° |
+| `/joint_commands`, `/joint_states` | Float64MultiArray | 7 arm joints + 2 finger joints |
+| `/clock` | rosgraph_msgs/Clock | simulated time (240 Hz steps) |
+
+Labels: `red_cube`, `green_cube`, `yellow_cylinder`, `cup`, `blue_platform` (static, never picked).
+
+## Setup, build, test, run
+
+Ubuntu 24.04, ROS 2 Jazzy, Python 3.12.
+```bash
+python3 -m venv --system-site-packages venv && touch venv/COLCON_IGNORE
+source /opt/ros/jazzy/setup.bash && source venv/bin/activate
+pip install -r requirements.txt
+cd vla_ws && python -m colcon build && source install/setup.bash   # NOT plain `colcon build`:
+# it writes #!/usr/bin/python3 shebangs and the nodes then miss the venv packages.
+
+# tests (unit + ament flake8/pep257), per package:
+for p in vla_brain vla_perception vla_simulation; do (cd src/$p && python -m pytest test -q); done
+
+ros2 launch vla_simulation vla_system.launch.py use_gui:=False            # VLM planner (default)
+ros2 launch vla_simulation vla_system.launch.py planner:=keyword          # no VLM
+ros2 topic pub --once /user_command std_msgs/msg/String "{data: 'put the red cube on the platform'}"
+ros2 topic echo /planner/response
+python3 scripts/eval_planner.py -v     # needs Ollama + `ollama pull qwen2.5vl:3b`
+```
+Code style: ament flake8 (single quotes, google import order, max line 99) and pep257 — the tests fail otherwise.
+
+## Key design decisions (and why) — do not undo without evidence
+
+- **Simulated time everywhere.** The headless sim runs ~1/6 real time (physics + rendering share one
+  thread). Wall-clock timing made grasps fail. The sim publishes `/clock`; all other nodes run with
+  `use_sim_time`; camera/joint states are emitted every N physics steps. Never time logic with `time.time()`.
+- **Planner state machine** (`planner_node.STATES`): states advance when the goal is *reached*
+  (arm within `REACHED_TOL` of the IK target; fingers stopped for GRASPING; fingers open for
+  RELEASING), with min/max times and a logged timeout. IK is solved once per state, seeded from
+  measured joints; arm commands are rate-limited (`MAX_JOINT_SPEED`) starting from measured joints.
+- **`PICK_Z = 0.02`**: fingertips reach ~7 mm below the grasp target; at 5 mm they touched the floor,
+  friction pinned them open and grasps only "worked" by luck during the lift.
+- **Separate finger gains in the sim** (`FINGER_*`): arm gains are deliberately soft (anti-buzz);
+  with the same gains the gripper took ~4 s to close and shoved objects.
+- **RETREATING state** (straight up after release): going straight home dragged placed objects 7–8 cm.
+- **Verification by EMA reset**: detections are re-collected fresh on entering VERIFYING.
+- **VLM planner** (`vlm_planner.py`): Ollama `/api/chat` with a JSON-schema `format` whose enums are
+  the *visible* labels. The `object` enum includes static labels on purpose — restricting it made
+  the model silently substitute another object; `validate_plan` rejects static/unknown/self-placement.
+  Feasibility is generated before steps. Few-shot examples use a *different* scene so the model
+  learns the pattern, not the labels. `find_ambiguity` (deterministic) turns plans for under-specified
+  references ("the cube" with two cubes visible) into a clarifying question — the 3B model guesses.
+  Keyword parser is the fallback when Ollama is unreachable.
+- **Model choice**: target hardware is an RTX 3050 Laptop 6 GB VRAM / 16 GB RAM. `qwen2.5vl:3b`
+  (~3 GB) fits alongside YOLO and the sim. pi0/pi0.5, OpenVLA, GR00T do not fit locally;
+  SmolVLA (~450M) is the planned learned-policy candidate (fine-tune on demos from the scripted planner).
+
+## Status (update with every PR)
+
+As of 2026-12-18 (PR for Phase 0 + VLM planner):
+- Single pick-and-place of red cube / green cube / yellow cylinder onto the platform: 3/3 headless
+  runs succeed (visually confirmed), no state timeouts.
+- VLM planner: 14/14 on `scripts/eval_planner.py` (median ~3.5 s text-only on CPU). Small set and the
+  prompt was tuned on it — treat as a baseline.
+- Two-step plan "red on platform, then green on red" executes end to end via the VLM, **but the stack
+  is wrong** (see Known issues #1).
+- Tests: 71 unit/lint tests pass across the three packages.
+
+## Known issues / next steps (in priority order)
+
+1. **False success on stacking.** Green landed next to red; verifier passed it (pixel threshold
+   100 px is for the big platform). Root cause: object positions come from colour-mask pixel
+   centroids, biased toward the camera-facing side face (platform x off by ~4.6 cm; cubes ~1 cm) and
+   depth at that pixel hits the side face (too low). Fix: 3D positions from depth (top-surface
+   points/mask→point cloud), a 3D verifier (object above target top, xy within target extent), and
+   per-target thresholds.
+2. Ollama installed as a **snap** cannot see CUDA → model runs 100% on CPU (~30 s per plan with
+   image). Fix: official Ollama installer (needs sudo). Check with `ollama ps` (PROCESSOR column).
+3. Perception: whole-image colour centroids (no blobs, merges same-colour objects); YOLO only finds
+   COCO classes. Next: open-vocabulary detection (OWLv2 / Grounding-DINO) + depth.
+4. Interfaces are JSON-in-String and `/joint_states` is Float64MultiArray (not sensor_msgs/JointState);
+   no TF tree; camera parameters are duplicated in sim and planner. Phase 1: typed msgs/action, TF, YAML params.
+5. Nodes take >10 s to exit on SIGINT.
+6. `agy --mode auto` fails on the owner's laptop (AppArmor blocks unprivileged user namespaces).
+
+Roadmap after that: VLM verifier/replanning → LeRobot data engine (randomised scenes, scripted
+expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
+scripted baseline.
