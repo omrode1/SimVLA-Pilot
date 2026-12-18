@@ -2,6 +2,7 @@
 
 from collections import OrderedDict
 import json
+import math
 
 import cv2
 from cv_bridge import CvBridge
@@ -35,6 +36,11 @@ MIN_COMPONENT_AREA = 50
 FLOOR_Z_THRESHOLD = 0.005
 TOP_SURFACE_BAND = 0.005
 MAX_DEPTH_CACHE = 10
+OUTLIER_IQR_FACTOR = 1.5
+MIN_OUTLIER_FILTER_POINTS = 4
+MIN_FILTERED_POINTS = 3
+# Below this aspect ratio (long/short) a footprint is near-square/round and yaw is ill-defined.
+MIN_YAW_ASPECT_RATIO = 1.15
 
 
 def mask_centroid(mask):
@@ -45,25 +51,78 @@ def mask_centroid(mask):
     return None
 
 
+def _normalise_yaw(angle: float) -> float:
+    """Wrap an undirected axis angle in radians into [-pi/2, pi/2)."""
+    half_pi = math.pi / 2.0
+    wrapped = (angle + half_pi) % math.pi - half_pi
+    if wrapped >= half_pi:
+        wrapped -= math.pi
+    return float(wrapped)
+
+
+def estimate_oriented_footprint(xy: np.ndarray):
+    """
+    Estimate oriented top-surface footprint [long, short] and axis yaw.
+
+    Fits cv2.minAreaRect to 2D xy points after rejecting distant radial
+    outliers with a Tukey IQR fence (d <= Q3 + 1.5 * IQR around the
+    coordinatewise median). Unlike axis-aligned 5th-95th percentile extents,
+    this stays invariant to object yaw and recovers the true side lengths of
+    boxes (including squares without PCA diagonal drift); unlike raw
+    minAreaRect, the IQR fence rejects isolated edge outliers while keeping
+    100% of any clean uniform rectangle or disk.
+
+    Returns (oriented_extent, yaw) where oriented_extent is [long, short] in
+    metres (long >= short) and yaw is the angle of the long axis in world xy
+    in radians, normalised to [-pi/2, pi/2). For near-square or round
+    footprints (long / short < 1.15) yaw is ill-defined; a finite angle is
+    still returned. Returns (None, None) when xy is empty.
+    """
+    pts = np.asarray(xy, dtype=np.float64)
+    if pts.shape[0] == 0:
+        return None, None
+
+    center = np.median(pts, axis=0)
+    centered = pts - center
+    if centered.shape[0] >= MIN_OUTLIER_FILTER_POINTS:
+        dists = np.linalg.norm(centered, axis=1)
+        q1, q3 = np.percentile(dists, [25.0, 75.0])
+        iqr = q3 - q1
+        if iqr > 0.0:
+            keep = dists <= q3 + OUTLIER_IQR_FACTOR * iqr
+            if int(np.count_nonzero(keep)) >= MIN_FILTERED_POINTS:
+                centered = centered[keep]
+
+    (_, _), (w, h), angle_deg = cv2.minAreaRect(centered.astype(np.float32))
+    theta = math.radians(angle_deg)
+    if w >= h:
+        long_side, short_side = float(w), float(h)
+        yaw = _normalise_yaw(theta)
+    else:
+        long_side, short_side = float(h), float(w)
+        yaw = _normalise_yaw(theta + math.pi / 2.0)
+    return [long_side, short_side], yaw
+
+
 def _estimate_region_3d(us, vs, depth_m):
-    """Estimate top-surface 3D position, top_z, xy extent, and point count."""
+    """Estimate top-surface 3D position, top_z, extents, yaw, and point count."""
     if depth_m is None or us.size == 0:
-        return None, None, None, None
+        return None, None, None, None, None, None
 
     ds = depth_m[vs, us]
     valid = np.isfinite(ds) & (ds > 0.0) & (ds < camera_model.FAR)
     if not np.any(valid):
-        return None, None, None, None
+        return None, None, None, None, None, None
 
     pts = camera_model.backproject(us[valid], vs[valid], ds[valid])
     pts = pts[pts[:, 2] >= FLOOR_Z_THRESHOLD]
     if pts.shape[0] == 0:
-        return None, None, None, None
+        return None, None, None, None, None, None
 
     max_z = float(np.max(pts[:, 2]))
     top = pts[pts[:, 2] >= max_z - TOP_SURFACE_BAND]
     if top.shape[0] == 0:
-        return None, None, None, None
+        return None, None, None, None, None, None
 
     top_z = float(np.median(top[:, 2]))
     # Midpoint of 5th-95th percentiles resists edge noise and avoids perspective
@@ -72,17 +131,21 @@ def _estimate_region_3d(us, vs, depth_m):
     p5_y, p95_y = np.percentile(top[:, 1], [5.0, 95.0])
     position = [0.5 * float(p5_x + p95_x), 0.5 * float(p5_y + p95_y), top_z]
     extent = [float(p95_x - p5_x), float(p95_y - p5_y)]
-    return position, top_z, extent, int(top.shape[0])
+    oriented_extent, yaw = estimate_oriented_footprint(top[:, :2])
+    return position, top_z, extent, int(top.shape[0]), oriented_extent, yaw
 
 
 def _build_detection(pixel, us, vs, depth_m):
-    position, top_z, extent, n_points = _estimate_region_3d(us, vs, depth_m)
+    position, top_z, extent, n_points, oriented_extent, yaw = _estimate_region_3d(
+        us, vs, depth_m)
     return {
         'pixel': [int(pixel[0]), int(pixel[1])],
         'position': position,
         'top_z': top_z,
         'extent': extent,
         'n_points': n_points,
+        'oriented_extent': oriented_extent,
+        'yaw': yaw,
     }
 
 
