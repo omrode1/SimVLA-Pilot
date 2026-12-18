@@ -1,14 +1,17 @@
 """Tests for 3D detections, grasp/place heights and the 3D placement verifier."""
 
 import json
+import math
 import time
 
+import numpy as np
 import pytest
 from std_msgs.msg import String
 
 from vla_brain.planner_node import (
-    check_placement, DEFAULT_OBJECT_HEIGHT, grasp_z, parse_detections, place_z,
-    VERIFY_TIMEOUT)
+    check_placement, choose_pick_yaw, DEFAULT_OBJECT_HEIGHT, grasp_z,
+    parse_detections, place_z, VERIFY_TIMEOUT)
+from vla_perception import camera_model
 
 CUBE = 0.05
 PLATFORM_TOP = 0.04
@@ -25,7 +28,7 @@ class FakePub:
 
 def det3d(x, y, top_z, extent=(0.05, 0.05), pixel=(320.0, 240.0)):
     return {'pixel': list(pixel), 'position': [x, y, top_z], 'top_z': top_z,
-            'extent': list(extent), 'n_points': 200}
+            'extent': list(extent) if extent is not None else None, 'n_points': 200}
 
 
 @pytest.fixture
@@ -37,6 +40,8 @@ def node(planner, monkeypatch):
     planner.object_pos = None
     planner.target_pos = None
     planner.object_height = DEFAULT_OBJECT_HEIGHT
+    planner.object_extent = None
+    planner.pick_yaw = 0.0
     planner.target_info = None
     planner.current_joints = None
     planner.detect_ema = {}
@@ -227,3 +232,144 @@ def test_verify_2d_fallback(node):
     status = last_status(node)
     assert status['result'] == 'success'
     assert status['reason'] == 'verified in 2D only'
+
+
+# ------------------------------------------------- fallen-object shape check
+
+def test_check_placement_upright_cylinder_passes():
+    result, reason, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_extent=[0.043, 0.042], expected_extent=[0.042, 0.042])
+    assert result == 'success'
+    assert reason == 'object on target'
+
+
+def test_check_placement_lying_cylinder_fails():
+    result, reason, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_extent=[0.048, 0.026], expected_extent=[0.042, 0.042])
+    assert result == 'failure'
+    assert reason == 'object fell over (top surface changed shape)'
+
+
+def test_check_placement_cube_rotated_90_passes():
+    result, _, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_extent=[0.046, 0.049], expected_extent=[0.049, 0.046])
+    assert result == 'success'
+
+
+@pytest.mark.parametrize('obj_ext,exp_ext', [
+    (None, [0.042, 0.042]),
+    ([0.048, 0.026], None),
+    (None, None),
+])
+def test_check_placement_missing_extents_fallback(obj_ext, exp_ext):
+    result, reason, _ = check_placement(
+        [0.5, 0.3], PLATFORM_TOP + CUBE, [0.5, 0.3, PLATFORM_TOP], [0.15, 0.15], CUBE,
+        obj_extent=obj_ext, expected_extent=exp_ext)
+    assert result == 'success'
+    assert reason == 'object on target'
+
+
+def test_verify_lying_cylinder_fails(node):
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {'yellow_cylinder': det3d(0.49, -0.25, CUBE, extent=(0.042, 0.042)),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.set_state('VERIFYING')
+    send(node, {'yellow_cylinder': det3d(0.505, 0.295, PLATFORM_TOP + CUBE,
+                                         extent=(0.048, 0.026))})
+    status = last_status(node)
+    assert node.state == 'IDLE'
+    assert status['result'] == 'failure'
+    assert status['reason'] == 'object fell over (top surface changed shape)'
+
+
+def test_verify_cube_rotated_90_passes(node):
+    start_task(node, obj='red_cube', target='blue_platform')
+    send(node, {'red_cube': det3d(0.45, -0.2, CUBE, extent=(0.049, 0.046)),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.set_state('VERIFYING')
+    send(node, {'red_cube': det3d(0.5, 0.3, PLATFORM_TOP + CUBE, extent=(0.046, 0.049))})
+    status = last_status(node)
+    assert status['result'] == 'success'
+
+
+def test_verify_missing_extent_falls_back(node):
+    start_task(node, obj='yellow_cylinder', target='blue_platform')
+    send(node, {'yellow_cylinder': det3d(0.49, -0.25, CUBE, extent=None),
+                'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15))})
+    node.set_state('VERIFYING')
+    send(node, {'yellow_cylinder': det3d(0.5, 0.3, PLATFORM_TOP + CUBE, extent=(0.048, 0.026))})
+    status = last_status(node)
+    assert status['result'] == 'success'
+
+
+# ------------------------------------------------ neighbour-aware pick yaw
+
+def test_choose_pick_yaw_clear_defaults_zero():
+    dets = {
+        'red_cube': det3d(0.5, -0.2, CUBE),
+        'cup': det3d(0.5, 0.0, 0.09, extent=(0.07, 0.07)),
+    }
+    assert choose_pick_yaw([0.5, -0.2], 'red_cube', dets) == pytest.approx(0.0)
+
+
+def test_choose_pick_yaw_avoids_y_neighbour():
+    dets = {
+        'red_cube': det3d(0.428, -0.216, CUBE),
+        'cup': det3d(0.432, -0.116, 0.09, extent=(0.07, 0.07)),
+    }
+    yaw = choose_pick_yaw([0.428, -0.216], 'red_cube', dets)
+    assert math.isclose(abs(yaw), math.pi / 2.0, abs_tol=1e-6)
+
+
+def test_choose_pick_yaw_keeps_zero_when_x_neighbour():
+    dets = {
+        'red_cube': det3d(0.45, -0.2, CUBE),
+        'cup': det3d(0.55, -0.2, 0.09, extent=(0.07, 0.07)),
+    }
+    assert choose_pick_yaw([0.45, -0.2], 'red_cube', dets) == pytest.approx(0.0)
+
+
+def test_locate_uses_pick_yaw_only_for_pick_states(node):
+    start_task(node, obj='red_cube', target='blue_platform')
+    send(node, {
+        'red_cube': det3d(0.428, -0.216, CUBE),
+        'cup': det3d(0.432, -0.116, 0.09, extent=(0.07, 0.07)),
+        'blue_platform': det3d(0.5, 0.3, PLATFORM_TOP, extent=(0.15, 0.15)),
+    })
+    assert node.state == 'MOVING_TO_PICK'
+    assert math.isclose(abs(node.pick_yaw), math.pi / 2.0, abs_tol=1e-6)
+    node.control_loop()
+    pick_hover_q = list(node.state_arm_target)
+    node.set_state('MOVING_TO_PLACE')
+    node.control_loop()
+    place_hover_q = list(node.state_arm_target)
+    expected_place_q = node.calculate_ik([0.5, 0.3, 0.25], yaw=0.0)
+    assert place_hover_q == pytest.approx(expected_place_q, abs=1e-4)
+    assert pick_hover_q != pytest.approx(
+        node.calculate_ik([0.428, -0.216, 0.25], yaw=0.0), abs=0.1)
+
+
+def test_choose_pick_yaw_uses_depth_for_unlabelled_obstacle():
+    # Construct a synthetic depth map with an unlabelled 9 cm tall obstacle at +y (0.10 m away).
+    obj_xy = [0.43, -0.22]
+    cam_pos = camera_model.camera_position()
+    fwd = camera_model.camera_forward()
+    # Floor plane at z = 0 approximated around camera target depth, plus obstacle patch at z = 0.09
+    depth_image = np.full((camera_model.HEIGHT, camera_model.WIDTH), 1.0, dtype=np.float32)
+    xs = np.linspace(0.40, 0.46, 15)
+    ys = np.linspace(-0.15, -0.09, 15)
+    gx, gy = np.meshgrid(xs, ys)
+    pts = np.stack([gx.ravel(), gy.ravel(), np.full(gx.size, 0.09)], axis=1)
+    us, vs = camera_model.project(pts)
+    depths = (pts - cam_pos) @ fwd
+    for u, v, d in zip(us, vs, depths):
+        iu, iv = int(round(u)), int(round(v))
+        if 0 <= iu < camera_model.WIDTH and 0 <= iv < camera_model.HEIGHT:
+            depth_image[iv - 2:iv + 3, iu - 2:iu + 3] = float(d)
+    yaw = choose_pick_yaw(
+        obj_xy, 'red_cube', {'red_cube': det3d(obj_xy[0], obj_xy[1], CUBE)},
+        depth_image=depth_image, obj_extent=[0.05, 0.05], pick_z=0.02)
+    assert math.isclose(abs(yaw), math.pi / 2.0, abs_tol=1e-6)
