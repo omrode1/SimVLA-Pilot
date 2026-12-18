@@ -25,7 +25,7 @@ for pkg in ('vla_simulation', 'vla_brain', 'vla_perception'):
         sys.path.insert(0, pkg_dir)
 
 from vla_brain.plan_executor import MAX_RETRIES_PER_STEP, PlanExecutor  # noqa: E402
-from vla_brain.planner_node import CONTROL_DT, PlannerNode  # noqa: E402
+from vla_brain.planner_node import CONTROL_DT, place_z, PlannerNode  # noqa: E402
 from vla_brain.vlm_planner import keyword_replan, OllamaPlanner  # noqa: E402
 from vla_perception.perception_node import (  # noqa: E402
     COLOR_RANGES, detect_objects, mask_centroid)
@@ -70,7 +70,12 @@ STACK_STEPS = (
     ('red_cube', 'blue_platform'),
     ('green_cube', 'red_cube'),
 )
-INJECT_MODES = ('drop', 'nudge', 'move')
+RESTACK_STEPS = (
+    ('green_cube', 'red_cube'),
+    ('green_cube', 'blue_platform'),
+)
+INJECT_MODES = ('drop', 'nudge', 'move', 'tip')
+TIP_YAW_CHOICES_DEG = (0, 30, 45, 60, 90)
 NUDGE_MIN_OFFSET = 0.08
 NUDGE_EDGE_CLEARANCE = 0.02
 MOVE_FALLBACK_SPACING = 0.075
@@ -170,6 +175,7 @@ class SimSession:
         self.inject_mode = inject_mode
         self.inject_seed = inject_seed
         self.injected = False
+        self.injected_yaw_deg = None
         self._prev_node_state = 'IDLE'
         self.sim_client = p.connect(p.DIRECT)
         p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=self.sim_client)
@@ -363,6 +369,40 @@ class SimSession:
         if new_xy is not None:
             self._reset_body_upright(body_id, new_xy[0], new_xy[1], object_half_height(spec))
 
+    def _inject_tip(self) -> bool:
+        task = self.node.current_task or {}
+        obj_label = task.get('object')
+        tgt_label = task.get('target')
+        if not obj_label or obj_label not in self.body_ids:
+            return False
+        if not tgt_label or tgt_label not in self.body_ids:
+            return False
+        spec = self.layout_by_label[obj_label]
+        if spec.get('shape') != 'cylinder':
+            return False
+        tgt_pos, _ = p.getBasePositionAndOrientation(
+            self.body_ids[tgt_label], physicsClientId=self.sim_client)
+        tgt_top = object_top_z(self.layout_by_label[tgt_label], center_z=tgt_pos[2])
+        radius = float(spec['size'][0])
+        rng = np.random.default_rng(self.inject_seed + 2000)
+        yaw_deg = int(rng.choice(TIP_YAW_CHOICES_DEG))
+        orn = p.getQuaternionFromEuler([0.0, np.pi / 2.0, float(np.deg2rad(yaw_deg))])
+        body_id = self.body_ids[obj_label]
+        p.resetBasePositionAndOrientation(
+            body_id,
+            [float(tgt_pos[0]), float(tgt_pos[1]), float(tgt_top + radius)],
+            orn,
+            physicsClientId=self.sim_client,
+        )
+        p.resetBaseVelocity(
+            body_id,
+            linearVelocity=[0.0, 0.0, 0.0],
+            angularVelocity=[0.0, 0.0, 0.0],
+            physicsClientId=self.sim_client,
+        )
+        self.injected_yaw_deg = yaw_deg
+        return True
+
     def _maybe_inject(self) -> None:
         cur = self.node.state
         prev = self._prev_node_state
@@ -378,6 +418,9 @@ class SimSession:
         elif self.inject_mode == 'move' and prev == 'LOCATING' and cur == 'MOVING_TO_PICK':
             self._inject_move()
             self.injected = True
+        elif self.inject_mode == 'tip' and prev == 'RELEASING' and cur == 'RETREATING':
+            if self._inject_tip():
+                self.injected = True
 
     def _render_camera(self) -> tuple[np.ndarray, np.ndarray]:
         images = p.getCameraImage(
@@ -475,6 +518,8 @@ class SimSession:
             'object': obj_label,
             'target': tgt_label,
             'planner_result': self._step_result,
+            'reason_code': self._step_reason_code,
+            'reason': self._step_reason,
             'gt_success': gt['gt_success'],
             'agreement': bool(planner_ok == gt['gt_success']),
             'false_success': bool(planner_ok and not gt['gt_success']),
@@ -592,6 +637,7 @@ def run_recovery_episode(
         'false_done': bool(done and not gt_success),
         'within_budget': len(executor.history) <= executor.max_total_steps,
         'injected': session.injected,
+        'injected_yaw_deg': session.injected_yaw_deg,
         'sim_time': float(sum(s['sim_time'] for s in step_records)),
     }
 
@@ -623,6 +669,8 @@ def run_single_episode(
         'false_success': step['false_success'],
         'false_failure': step['false_failure'],
         'xy_error': step['xy_error'],
+        'injected': session.injected,
+        'injected_yaw_deg': session.injected_yaw_deg,
         'sim_time': step['sim_time'],
         'timeout_warnings': step['timeout_warnings'],
     }
@@ -679,6 +727,80 @@ def run_stack_episode(
         'false_success': bool(planner_success and not gt_success),
         'false_failure': bool((not planner_success) and gt_success),
         'xy_error': steps[-1]['xy_error'],
+        'injected': session.injected,
+        'injected_yaw_deg': session.injected_yaw_deg,
+        'sim_time': float(sum(s['sim_time'] for s in steps)),
+        'timeout_warnings': all_warnings,
+    }
+
+
+def run_restack_episode(
+    layout_mode: str,
+    seed: int,
+    inject_mode: str = 'none',
+) -> dict:
+    """Run restack: green -> red (floor), then green -> blue_platform (from stack)."""
+    layout = DEFAULT_LAYOUT if layout_mode == 'default' else random_layout(seed)
+    session = SimSession(layout, inject_mode=inject_mode, inject_seed=seed)
+    steps = []
+    step1_ok = False
+    step2_planner_ok = False
+    step2_gt_ok = False
+    planner_object_height = None
+    planner_place_z = None
+    planner_pick_z = None
+    true_object_height = 2.0 * object_half_height(session.layout_by_label[RESTACK_STEPS[1][0]])
+    true_place_z = None
+    try:
+        session.settle()
+        step1 = session.run_step(*RESTACK_STEPS[0])
+        steps.append(step1)
+        step1_ok = bool(step1['planner_result'] == 'success' and step1['gt_success'])
+        if step1_ok:
+            step2 = session.run_step(*RESTACK_STEPS[1])
+            steps.append(step2)
+            step2_planner_ok = step2['planner_result'] == 'success'
+            step2_gt_ok = bool(step2['gt_success'])
+            planner_object_height = float(session.node.object_height)
+            if session.node.object_pos is not None:
+                planner_pick_z = float(session.node.object_pos[2])
+            if session.node.target_pos is not None:
+                planner_place_z = float(session.node.arm_target_position('place')[2])
+            tgt_label = RESTACK_STEPS[1][1]
+            tgt_pos, _ = p.getBasePositionAndOrientation(
+                session.body_ids[tgt_label], physicsClientId=session.sim_client)
+            tgt_top = object_top_z(session.layout_by_label[tgt_label], center_z=tgt_pos[2])
+            true_place_z = float(place_z(tgt_top, true_object_height))
+    finally:
+        session.close()
+
+    all_warnings = [w for s in steps for w in s['timeout_warnings']]
+    step1_false_success = bool(steps[0]['false_success'])
+    return {
+        'scenario': 'restack',
+        'layout': layout_mode,
+        'seed': seed,
+        'inject': inject_mode,
+        'task': 'green_cube -> red_cube, green_cube -> blue_platform',
+        'steps': steps,
+        'step1_ok': step1_ok,
+        'step1_failed': not step1_ok,
+        'step1_false_success': step1_false_success,
+        'planner_success': step2_planner_ok,
+        'gt_success': step2_gt_ok,
+        'agreement': bool(step2_planner_ok == step2_gt_ok) if step1_ok else None,
+        'false_success': (
+            bool(step2_planner_ok and not step2_gt_ok) if step1_ok else False
+        ),
+        'false_failure': (
+            bool((not step2_planner_ok) and step2_gt_ok) if step1_ok else False
+        ),
+        'xy_error': steps[-1]['xy_error'],
+        'planner_object_height': planner_object_height,
+        'true_object_height': float(true_object_height),
+        'planner_pick_z': planner_pick_z,
+        'planner_place_z': planner_place_z,
+        'true_place_z': true_place_z,
         'sim_time': float(sum(s['sim_time'] for s in steps)),
         'timeout_warnings': all_warnings,
     }
@@ -735,6 +857,93 @@ def summarize_episodes(episodes: list[dict]) -> list[dict]:
                 'mean_attempts': float(np.mean(attempts)),
                 'max_attempts': int(np.max(attempts)),
             })
+
+    restack_eps = [ep for ep in episodes if ep['scenario'] == 'restack']
+    if restack_eps:
+        n = len(restack_eps)
+        s1_fail = sum(1 for ep in restack_eps if ep.get('step1_failed'))
+        s1_fs = sum(1 for ep in restack_eps if ep.get('step1_false_success'))
+        ran = [ep for ep in restack_eps if not ep.get('step1_failed')]
+        n_ran = len(ran)
+        gt_ok = sum(1 for ep in ran if ep['gt_success'])
+        plan_ok = sum(1 for ep in ran if ep['planner_success'])
+        false_succ = sum(1 for ep in ran if ep['false_success'])
+        false_fail = sum(1 for ep in ran if ep['false_failure'])
+        xy = [ep['xy_error'] for ep in ran]
+        ph = [ep['planner_object_height'] for ep in ran
+              if ep.get('planner_object_height') is not None]
+        th = [ep['true_object_height'] for ep in ran
+              if ep.get('true_object_height') is not None]
+        ppz = [ep['planner_place_z'] for ep in ran
+               if ep.get('planner_place_z') is not None]
+        tpz = [ep['true_place_z'] for ep in ran
+               if ep.get('true_place_z') is not None]
+        rows.append({
+            'scenario': 'restack',
+            'episodes': n,
+            'step1_failed_count': s1_fail,
+            'step1_false_successes': s1_fs,
+            'step2_episodes': n_ran,
+            'gt_success_count': gt_ok,
+            'gt_success_rate': (gt_ok / n_ran) if n_ran else 0.0,
+            'planner_success_count': plan_ok,
+            'planner_success_rate': (plan_ok / n_ran) if n_ran else 0.0,
+            'false_successes': false_succ,
+            'false_failures': false_fail,
+            'mean_xy_error': float(np.mean(xy)) if xy else 0.0,
+            'max_xy_error': float(np.max(xy)) if xy else 0.0,
+            'mean_planner_object_height': float(np.mean(ph)) if ph else None,
+            'mean_true_object_height': float(np.mean(th)) if th else None,
+            'mean_planner_place_z': float(np.mean(ppz)) if ppz else None,
+            'mean_true_place_z': float(np.mean(tpz)) if tpz else None,
+        })
+    return rows
+
+
+def summarize_tip_by_yaw(episodes: list[dict]) -> list[dict]:
+    """Summarize fell_over detection rate per injected cylinder yaw."""
+    groups: dict[tuple[str, int], list[dict]] = {}
+    for ep in episodes:
+        yaw = ep.get('injected_yaw_deg')
+        if yaw is None:
+            continue
+        key = (ep['scenario'], int(yaw))
+        groups.setdefault(key, []).append(ep)
+
+    rows = []
+    for (scenario, yaw_deg) in sorted(groups):
+        eps = groups[(scenario, yaw_deg)]
+        detected = 0
+        false_count = 0
+        reasons: dict[str, int] = {}
+        for ep in eps:
+            if scenario == 'recovery':
+                hist = ep.get('history') or []
+                codes = [h.get('reason_code') or 'ok' for h in hist]
+                if any(c == 'fell_over' for c in codes):
+                    detected += 1
+                if ep.get('false_done'):
+                    false_count += 1
+                code = codes[0] if codes else 'none'
+            else:
+                step = (ep.get('steps') or [{}])[-1]
+                code = step.get('reason_code') or (
+                    'ok' if step.get('planner_result') == 'success' else 'none')
+                if step.get('planner_result') == 'failure' and code == 'fell_over':
+                    detected += 1
+                if ep.get('false_success'):
+                    false_count += 1
+            reasons[code] = reasons.get(code, 0) + 1
+        n = len(eps)
+        rows.append({
+            'scenario': scenario,
+            'yaw_deg': yaw_deg,
+            'episodes': n,
+            'detected_count': detected,
+            'detection_rate': detected / n,
+            'false_count': false_count,
+            'reason_codes': reasons,
+        })
     return rows
 
 
@@ -775,6 +984,51 @@ def print_summary(rows: list[dict], episodes: list[dict]) -> None:
                 f"{r['false_done']:>10} {r['mean_attempts']:>8.2f} {r['max_attempts']:>8}"
             )
 
+    restack_rows = [r for r in rows if r['scenario'] == 'restack']
+    if restack_rows:
+        if std_rows or rec_rows:
+            print()
+        rs_header = (
+            f"{'scenario':<10} {'n':>4} {'s1_fail':>8} {'s2_n':>5} {'GT%':>8} {'Plan%':>8} "
+            f"{'FalseSucc':>10} {'FalseFail':>10} {'PlanH(m)':>9} {'TrueH(m)':>9} "
+            f"{'PlanPlcZ':>9} {'TruePlcZ':>9}"
+        )
+        print(rs_header)
+        print('-' * len(rs_header))
+        for r in restack_rows:
+            ph = (f"{r['mean_planner_object_height']:.4f}"
+                  if r['mean_planner_object_height'] is not None else 'n/a')
+            th = (f"{r['mean_true_object_height']:.4f}"
+                  if r['mean_true_object_height'] is not None else 'n/a')
+            ppz = (f"{r['mean_planner_place_z']:.4f}"
+                   if r['mean_planner_place_z'] is not None else 'n/a')
+            tpz = (f"{r['mean_true_place_z']:.4f}"
+                   if r['mean_true_place_z'] is not None else 'n/a')
+            print(
+                f"{r['scenario']:<10} {r['episodes']:>4} {r['step1_failed_count']:>8} "
+                f"{r['step2_episodes']:>5} {100.0 * r['gt_success_rate']:>7.1f}% "
+                f"{100.0 * r['planner_success_rate']:>7.1f}% "
+                f"{r['false_successes']:>10} {r['false_failures']:>10} "
+                f'{ph:>9} {th:>9} {ppz:>9} {tpz:>9}'
+            )
+
+    tip_rows = summarize_tip_by_yaw(episodes)
+    if tip_rows:
+        print('\nTip detection by yaw:')
+        tip_header = (
+            f"{'scenario':<10} {'yaw':>5} {'n':>4} {'det':>4} {'det%':>8} "
+            f"{'False':>6}  {'reasons'}"
+        )
+        print(tip_header)
+        print('-' * len(tip_header))
+        for r in tip_rows:
+            reason_str = ', '.join(f'{k}:{v}' for k, v in sorted(r['reason_codes'].items()))
+            print(
+                f"{r['scenario']:<10} {r['yaw_deg']:>5} {r['episodes']:>4} "
+                f"{r['detected_count']:>4} {100.0 * r['detection_rate']:>7.1f}% "
+                f"{r['false_count']:>6}  {reason_str}"
+            )
+
     false_succs = [ep for ep in episodes if ep.get('false_success')]
     if false_succs:
         print('\nFalse-success episodes:')
@@ -807,6 +1061,32 @@ def print_summary(rows: list[dict], episodes: list[dict]) -> None:
                 f"false_done={ep['false_done']} | {hist_str}"
             )
 
+    restack_fails = [
+        ep for ep in episodes
+        if ep['scenario'] == 'restack'
+        and (ep.get('step1_failed') or not ep['gt_success']
+             or ep.get('false_success') or ep.get('step1_false_success'))
+    ]
+    if restack_fails:
+        print('\nFailed/skipped restack episodes:')
+        for ep in restack_fails:
+            if ep.get('step1_failed'):
+                s1 = ep['steps'][0]
+                print(
+                    f"  [restack] seed={ep['seed']} step1_failed "
+                    f"plan={s1['planner_result']} gt={s1['gt_success']} "
+                    f"xy={s1['xy_error']:.4f}m dz={s1['gt_details']['dz']:.4f}m"
+                )
+            else:
+                s2 = ep['steps'][-1]
+                print(
+                    f"  [restack] seed={ep['seed']} step2 "
+                    f"plan={s2['planner_result']} gt={s2['gt_success']} "
+                    f"plan_h={ep.get('planner_object_height')} "
+                    f"plan_place_z={ep.get('planner_place_z')} "
+                    f"xy={s2['xy_error']:.4f}m dz={s2['gt_details']['dz']:.4f}m"
+                )
+
 
 def _recovery_tasks() -> list[tuple[str, list[dict]]]:
     tasks = []
@@ -828,7 +1108,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Headless PyBullet + PlannerNode harness.')
     parser.add_argument(
         '--scenario',
-        choices=('single', 'stack', 'recovery', 'all'),
+        choices=('single', 'stack', 'recovery', 'restack', 'all'),
         default='all',
         help='Which scenario(s) to evaluate.',
     )
@@ -852,7 +1132,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         '--inject',
-        choices=('none', 'drop', 'nudge', 'move', 'all'),
+        choices=('none', 'drop', 'nudge', 'move', 'tip', 'all'),
         default='none',
         help='Failure injection mode (once per episode).',
     )
@@ -901,6 +1181,9 @@ def main(argv: list[str] | None = None) -> int:
             if 'stack' in scenarios:
                 for inj in inject_modes:
                     episodes.append(run_stack_episode(args.layout, seed, inj))
+            if 'restack' in scenarios:
+                for inj in inject_modes:
+                    episodes.append(run_restack_episode(args.layout, seed, inj))
             if 'recovery' in scenarios:
                 for inj in inject_modes:
                     for cmd, steps in _recovery_tasks():
@@ -926,6 +1209,9 @@ def main(argv: list[str] | None = None) -> int:
             'summary': summary,
             'episodes': episodes,
         }
+        tip_by_yaw = summarize_tip_by_yaw(episodes)
+        if tip_by_yaw:
+            payload['tip_by_yaw'] = tip_by_yaw
         with open(args.out, 'w', encoding='utf-8') as f:
             json.dump(payload, f, indent=2)
 
