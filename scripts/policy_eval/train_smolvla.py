@@ -8,7 +8,8 @@ This wrapper unfreezes only vision_model + connector after LeRobot set requires_
 
 --chunk-relative (consumed here, not passed on): train on chunk-relative arm actions. Every action
 in a sampled chunk gets the arm joints of the frame's observation.state subtracted (gripper stays
-absolute), and the action normalisation stats are recomputed for those targets. Absolute targets
+absolute), and the action normalisation stats are recomputed for those targets. The transform
+runs on each collated batch in the training loop (see chunk_relative_batch). Absolute targets
 one frame ahead were nearly the current state (the policy copied it, 2%), and per-frame deltas
 against the live state cannot even replay the expert (run3, #12). Evaluate such a checkpoint with
 eval_smolvla.py --action-mode chunk.
@@ -21,7 +22,6 @@ Usage: venv-lerobot/bin/python scripts/policy_eval/train_smolvla.py [--chunk-rel
 from pathlib import Path
 import sys
 
-from lerobot.datasets.lerobot_dataset import LeRobotDataset
 import numpy as np
 import torch
 
@@ -55,25 +55,24 @@ def chunk_relative_stats(actions: np.ndarray, states: np.ndarray, episodes: np.n
     return {k: v.astype(np.float32) if k != 'count' else v for k, v in out.items()}
 
 
-class ChunkRelativeLeRobotDataset(LeRobotDataset):
+def chunk_relative_batch(batch: dict) -> dict:
     """
-    LeRobotDataset whose action chunks are relative to the frame's arm joints.
+    Make a training batch's action chunks relative to each sample's arm joints (in place).
 
-    Defined at module level so dataloader workers can unpickle it.
+    batch['action'] is (B, chunk, 8) and batch['observation.state'] is (B, 8). Applied to the
+    collated batch in the training loop: LeRobotDataset defines __getitems__, so DataLoader never
+    calls an overridden __getitem__ (run4 trained on absolute actions that way).
     """
+    act, st = batch[ACTION_KEY], batch[STATE_KEY]
+    if st.dim() == act.dim():
+        st = st[:, -1]
+    batch[ACTION_KEY] = torch.cat(
+        [act[..., :NUM_ARM_JOINTS] - st[:, None, :NUM_ARM_JOINTS], act[..., NUM_ARM_JOINTS:]], -1)
+    return batch
 
-    def __getitem__(self, idx):
-        item = super().__getitem__(idx)
-        act, st = item[ACTION_KEY], item[STATE_KEY]
-        item[ACTION_KEY] = torch.cat(
-            [act[..., :NUM_ARM_JOINTS] - st[..., :NUM_ARM_JOINTS], act[..., NUM_ARM_JOINTS:]], -1)
-        return item
 
-
-def _make_chunk_relative(dataset, chunk: int):
-    """Make dataset items chunk-relative in place and replace its action stats."""
-    if type(dataset) is not LeRobotDataset:
-        raise TypeError(f'--chunk-relative supports LeRobotDataset only, got {type(dataset)}')
+def _set_chunk_relative_stats(dataset, chunk: int) -> None:
+    """Replace the dataset's action stats with stats of chunk-relative targets."""
     hf = dataset.hf_dataset.with_format(None)
     actions = np.asarray(hf[ACTION_KEY], dtype=np.float32)
     states = np.asarray(hf[STATE_KEY], dtype=np.float32)
@@ -84,24 +83,35 @@ def _make_chunk_relative(dataset, chunk: int):
         k: (torch.as_tensor(v) if torch.is_tensor(old.get(k)) else v) for k, v in stats.items()}
     print(f'[train_smolvla] chunk-relative actions (chunk {chunk}); arm std '
           f'{np.round(stats["std"][:NUM_ARM_JOINTS], 3).tolist()}', flush=True)
-    dataset.__class__ = ChunkRelativeLeRobotDataset
-    return dataset
 
 
 def _patch_chunk_relative() -> None:
     from lerobot.scripts import lerobot_train as lt
 
-    orig = lt.make_train_eval_datasets
+    orig_make = lt.make_train_eval_datasets
+    orig_pre = lt._preprocess_dataset_batch
+    checked = []
 
     def make_train_eval_datasets(cfg):
-        dataset, eval_dataset = orig(cfg)
-        chunk = cfg.policy.chunk_size
-        dataset = _make_chunk_relative(dataset, chunk)
-        if eval_dataset is not None:
-            eval_dataset = _make_chunk_relative(eval_dataset, chunk)
+        dataset, eval_dataset = orig_make(cfg)
+        _set_chunk_relative_stats(dataset, cfg.policy.chunk_size)
+        if eval_dataset is not None and eval_dataset.meta is not dataset.meta:
+            _set_chunk_relative_stats(eval_dataset, cfg.policy.chunk_size)
         return dataset, eval_dataset
 
+    def _preprocess_dataset_batch(batch, *args, **kwargs):
+        batch = chunk_relative_batch(batch)
+        if not checked:
+            first = batch[ACTION_KEY][:, 0, :NUM_ARM_JOINTS].abs().mean().item()
+            print(f'[train_smolvla] first batch: mean |relative arm action at k=0| = {first:.4f} '
+                  f'rad (absolute targets would be ~1 rad)', flush=True)
+            if first > 0.2:
+                raise RuntimeError('chunk-relative transform did not apply')
+            checked.append(True)
+        return orig_pre(batch, *args, **kwargs)
+
     lt.make_train_eval_datasets = make_train_eval_datasets
+    lt._preprocess_dataset_batch = _preprocess_dataset_batch
 
 
 def _patch_smolvla() -> None:

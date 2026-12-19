@@ -80,6 +80,13 @@ def test_chunk_relative_round_trip_and_stats() -> None:
     expected_j0 = [0.5, 1.5, 0.5, 0.5, 1.5, 0.5]
     assert np.isclose(stats['mean'][0], np.mean(expected_j0))
     assert np.isclose(stats['max'][0], 1.5)
+    # The collated batch transform (what training actually sees) matches chunk_relative.
+    import torch
+    batch = {'action': torch.as_tensor(np.stack([actions[0:2], actions[2:4]])),
+             'observation.state': torch.as_tensor(states[[0, 2]])}
+    out = ts.chunk_relative_batch(batch)['action'].numpy()
+    assert np.allclose(out[0], ev.chunk_relative(actions[0:2], states[0]))
+    assert np.allclose(out[1], ev.chunk_relative(actions[2:4], states[2]))
 
 
 def test_build_policy_observation() -> None:
