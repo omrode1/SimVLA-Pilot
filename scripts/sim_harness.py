@@ -49,6 +49,7 @@ from vla_simulation.simulation_node import (  # noqa: E402
     CAM_NEAR,
     CAM_WIDTH,
     CAMERA_EVERY_N_STEPS,
+    couple_panda_fingers,
     FINGER_FORCE,
     FINGER_POSITION_GAIN,
     FINGER_VELOCITY_GAIN,
@@ -273,6 +274,12 @@ class SimSession:
                     spinningFriction=0.1,
                     physicsClientId=self.sim_client,
                 )
+        if len(self.movable_joints) >= NUM_ARM_JOINTS + 2:
+            self.finger_gear_id = couple_panda_fingers(
+                self.robot_id,
+                self.movable_joints[NUM_ARM_JOINTS:NUM_ARM_JOINTS + 2],
+                client_id=self.sim_client,
+            )
 
         self.body_ids = spawn_scene(layout, client_id=self.sim_client)
 
