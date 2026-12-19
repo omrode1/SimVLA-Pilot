@@ -135,12 +135,28 @@ def build_task_list(tasks_mode: str) -> list[dict[str, str]]:
     return tasks
 
 
-def action_to_joint_targets(action: np.ndarray) -> tuple[list[float], list[float]]:
-    """Convert a policy action float32[8] into (arm_targets[7], finger_targets[2])."""
+def action_to_joint_targets(
+    action: np.ndarray,
+    state: np.ndarray | None = None,
+    action_mode: str = 'absolute',
+) -> tuple[list[float], list[float]]:
+    """
+    Convert a policy action float32[8] into (arm_targets[7], finger_targets[2]).
+
+    action_mode 'delta': the arm part is added to the measured joints in state (see
+    scripts/datagen/to_lerobot.py --action-mode).
+    """
     arr = np.asarray(action, dtype=np.float32).reshape(-1)
     if arr.shape != (ACTION_DIM,):
         raise ValueError(f'Expected action shape ({ACTION_DIM},), got {arr.shape}')
-    arm_targets = [float(v) for v in arr[:NUM_ARM_JOINTS]]
+    arm = arr[:NUM_ARM_JOINTS].astype(np.float64)
+    if action_mode == 'delta':
+        if state is None:
+            raise ValueError('delta actions need the measured state')
+        arm = arm + np.asarray(state, dtype=np.float64).reshape(-1)[:NUM_ARM_JOINTS]
+    elif action_mode != 'absolute':
+        raise ValueError(f'Unknown action mode {action_mode!r}')
+    arm_targets = [float(v) for v in arm]
     finger_target = (
         FINGER_CLOSE_TARGET
         if float(arr[NUM_ARM_JOINTS]) >= GRIPPER_CLOSE_THRESHOLD
@@ -526,6 +542,7 @@ def run_episode(
     max_sim_seconds: float,
     video_path: Path | None = None,
     layout_mode: str = 'random',
+    action_mode: str = 'absolute',
 ) -> dict[str, Any]:
     """Run one closed-loop episode and return metrics + action/state diagnostics."""
     import torch
@@ -572,7 +589,7 @@ def run_episode(
             action = action_t.detach().to('cpu').numpy().reshape(-1).astype(np.float32)
             actions_log.append(action)
 
-            arm_targets, finger_targets = action_to_joint_targets(action)
+            arm_targets, finger_targets = action_to_joint_targets(action, state, action_mode)
             sim.apply_joint_targets(arm_targets, finger_targets)
             sim.step_physics(STEPS_PER_ACTION)
 
@@ -739,6 +756,12 @@ def main(argv: list[str] | None = None) -> int:
         help='Actions executed per predicted chunk before re-planning (default: checkpoint).',
     )
     parser.add_argument(
+        '--action-mode',
+        choices=('absolute', 'delta'),
+        default='absolute',
+        help='How the checkpoint was trained (to_lerobot.py --action-mode; default absolute).',
+    )
+    parser.add_argument(
         '--rename-map',
         default=None,
         help='Optional JSON dict overriding preprocessor rename_map.',
@@ -786,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_sim_seconds=args.max_sim_seconds,
                 video_path=video_path,
                 layout_mode=args.layout,
+                action_mode=args.action_mode,
             )
             episodes.append(ep)
             print(

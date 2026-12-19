@@ -50,6 +50,17 @@ def test_action_to_joint_targets() -> None:
     assert fingers_mid == [0.04, 0.04]
     _, fingers_hi = ev.action_to_joint_targets(np.array([0] * 7 + [0.5], np.float32))
     assert fingers_hi == [0.0, 0.0]
+    delta = np.array([0.1] * 7 + [1.0], np.float32)
+    state = np.array([1, 2, 3, 4, 5, 6, 7, 0.08], np.float32)
+    arm_d, fingers_d = ev.action_to_joint_targets(delta, state, 'delta')
+    assert np.allclose(arm_d, [1.1, 2.1, 3.1, 4.1, 5.1, 6.1, 7.1], atol=1e-6)
+    assert fingers_d == [0.0, 0.0]
+    try:
+        ev.action_to_joint_targets(delta, None, 'delta')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('delta without state must raise')
 
 
 def test_build_policy_observation() -> None:
