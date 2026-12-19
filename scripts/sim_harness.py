@@ -25,7 +25,8 @@ for pkg in ('vla_simulation', 'vla_brain', 'vla_perception'):
         sys.path.insert(0, pkg_dir)
 
 from vla_brain.plan_executor import MAX_RETRIES_PER_STEP, PlanExecutor  # noqa: E402
-from vla_brain.planner_node import CONTROL_DT, place_z, PlannerNode  # noqa: E402
+from vla_brain.planner_node import (  # noqa: E402
+    CONTROL_DT, place_z, PlannerNode, TABLE_TARGET, TABLE_VERIFY_XY_TOL)
 from vla_brain.vlm_planner import keyword_replan, OllamaPlanner  # noqa: E402
 from vla_perception.perception_node import (  # noqa: E402
     COLOR_RANGES, detect_objects, mask_centroid)
@@ -74,6 +75,18 @@ RESTACK_STEPS = (
     ('green_cube', 'red_cube'),
     ('green_cube', 'blue_platform'),
 )
+# Cubes at the bottom, the cylinder on top (a cube on a cylinder slides off its round top).
+UNSTACK_BUILD_STEPS = (
+    ('red_cube', 'blue_platform'),
+    ('green_cube', 'red_cube'),
+    ('yellow_cylinder', 'green_cube'),
+)
+UNSTACK_STEPS = (
+    ('yellow_cylinder', 'table'),
+    ('green_cube', 'table'),
+    ('red_cube', 'table'),
+)
+DISTURB_MAX_DRIFT = 0.02  # m
 INJECT_MODES = ('drop', 'nudge', 'move', 'tip')
 TIP_YAW_CHOICES_DEG = (0, 30, 45, 60, 90)
 NUDGE_MIN_OFFSET = 0.08
@@ -113,6 +126,71 @@ def parse_seeds(spec: str) -> list[int]:
     return seeds
 
 
+def _tilt_and_upright(obj_orn, spec: dict) -> tuple[float, bool]:
+    rot = np.array(p.getMatrixFromQuaternion(obj_orn)).reshape(3, 3)
+    # Angle between world z and the closest axis that can stand up: any axis of a
+    # cube (it rests flat on every face), the long axis (either end) otherwise.
+    is_cube = spec['shape'] == 'box' and len(set(np.round(spec['size'], 6))) == 1
+    up = np.max(np.abs(rot[2, :])) if is_cube else abs(rot[2, 2])
+    tilt_deg = float(np.degrees(np.arccos(np.clip(up, -1.0, 1.0))))
+    return tilt_deg, bool(tilt_deg < UPRIGHT_MAX_TILT_DEG)
+
+
+def evaluate_table_placement(
+    obj_label: str,
+    body_ids: dict[str, int],
+    layout_by_label: dict[str, dict],
+    client_id: int,
+    target_xy: list[float] | tuple[float, float] | None = None,
+) -> dict:
+    """Evaluate ground-truth placement criteria for placing an object on the table floor."""
+    obj_pos, obj_orn = p.getBasePositionAndOrientation(
+        body_ids[obj_label], physicsClientId=client_id)
+    spec = layout_by_label[obj_label]
+    tilt_deg, upright = _tilt_and_upright(obj_orn, spec)
+
+    obj_bottom = object_bottom_z(spec, center_z=obj_pos[2])
+    dz = float(abs(obj_bottom - 0.0))
+    on_floor = bool(dz <= Z_CLEARANCE_TOL)
+
+    not_over_platform = True
+    if 'blue_platform' in body_ids:
+        plat_pos, _ = p.getBasePositionAndOrientation(
+            body_ids['blue_platform'], physicsClientId=client_id)
+        plat_hx, plat_hy = object_half_extents_xy(layout_by_label['blue_platform'])
+        obj_hx, obj_hy = object_half_extents_xy(spec)
+        if (abs(obj_pos[0] - plat_pos[0]) < plat_hx + obj_hx
+                and abs(obj_pos[1] - plat_pos[1]) < plat_hy + obj_hy):
+            not_over_platform = False
+
+    if target_xy is not None:
+        dx = float(abs(obj_pos[0] - target_xy[0]))
+        dy = float(abs(obj_pos[1] - target_xy[1]))
+        xy_error = float(np.hypot(dx, dy))
+        within_xy = bool(dx <= TABLE_VERIFY_XY_TOL and dy <= TABLE_VERIFY_XY_TOL)
+        tgt_out = [float(target_xy[0]), float(target_xy[1]), 0.0]
+    else:
+        dx = dy = xy_error = 0.0
+        within_xy = True
+        tgt_out = [float(obj_pos[0]), float(obj_pos[1]), 0.0]
+
+    return {
+        'gt_success': bool(upright and on_floor and not_over_platform and within_xy),
+        'upright': bool(upright),
+        'tilt_deg': tilt_deg,
+        'within_xy': within_xy,
+        'within_z': on_floor,
+        'on_floor': on_floor,
+        'not_over_platform': not_over_platform,
+        'xy_error': xy_error,
+        'dx': dx,
+        'dy': dy,
+        'dz': dz,
+        'object_pos': [float(v) for v in obj_pos],
+        'target_pos': tgt_out,
+    }
+
+
 def evaluate_placement(
     obj_label: str,
     tgt_label: str,
@@ -126,14 +204,8 @@ def evaluate_placement(
     tgt_pos, _ = p.getBasePositionAndOrientation(
         body_ids[tgt_label], physicsClientId=client_id)
 
-    rot = np.array(p.getMatrixFromQuaternion(obj_orn)).reshape(3, 3)
-    # Angle between world z and the closest axis that can stand up: any axis of a
-    # cube (it rests flat on every face), the long axis (either end) otherwise.
     spec = layout_by_label[obj_label]
-    is_cube = spec['shape'] == 'box' and len(set(np.round(spec['size'], 6))) == 1
-    up = np.max(np.abs(rot[2, :])) if is_cube else abs(rot[2, 2])
-    tilt_deg = float(np.degrees(np.arccos(np.clip(up, -1.0, 1.0))))
-    upright = tilt_deg < UPRIGHT_MAX_TILT_DEG
+    tilt_deg, upright = _tilt_and_upright(obj_orn, spec)
 
     dx = float(abs(obj_pos[0] - tgt_pos[0]))
     dy = float(abs(obj_pos[1] - tgt_pos[1]))
@@ -511,8 +583,13 @@ class SimSession:
                 break
 
         elapsed = self.sim_clock[0] - start_time
-        gt = evaluate_placement(
-            obj_label, tgt_label, self.body_ids, self.layout_by_label, self.sim_client)
+        if tgt_label == TABLE_TARGET:
+            gt = evaluate_table_placement(
+                obj_label, self.body_ids, self.layout_by_label, self.sim_client,
+                target_xy=self.node.place_xy)
+        else:
+            gt = evaluate_placement(
+                obj_label, tgt_label, self.body_ids, self.layout_by_label, self.sim_client)
         planner_ok = self._step_result == 'success'
         return {
             'object': obj_label,
@@ -806,6 +883,123 @@ def run_restack_episode(
     }
 
 
+def run_unstack_episode(
+    layout_mode: str,
+    seed: int,
+    inject_mode: str = 'none',
+) -> dict:
+    """Build a 3-object stack on the platform, then unstack top-down to table."""
+    layout = DEFAULT_LAYOUT if layout_mode == 'default' else random_layout(seed)
+    session = SimSession(layout, inject_mode=inject_mode, inject_seed=seed)
+    build_steps = []
+    unstack_steps = []
+    setup_failed = False
+    other_disturbed = False
+    disturb_details = {}
+    unstacked_labels = {obj for obj, _ in UNSTACK_STEPS}
+    other_labels = [
+        obj['label'] for obj in layout
+        if not obj['static'] and obj['label'] not in unstacked_labels
+    ]
+    try:
+        session.settle()
+        for obj_label, tgt_label in UNSTACK_BUILD_STEPS:
+            res = session.run_step(obj_label, tgt_label)
+            build_steps.append(res)
+            if not (res['planner_result'] == 'success' and res['gt_success']):
+                setup_failed = True
+                break
+        if not setup_failed:
+            for obj_label, tgt_label in UNSTACK_BUILD_STEPS:
+                chk = evaluate_placement(
+                    obj_label, tgt_label,
+                    session.body_ids, session.layout_by_label, session.sim_client)
+                if not chk['gt_success']:
+                    setup_failed = True
+                    break
+
+        initial_other_pos = {}
+        if not setup_failed:
+            for lbl in other_labels:
+                pos, _ = p.getBasePositionAndOrientation(
+                    session.body_ids[lbl], physicsClientId=session.sim_client)
+                initial_other_pos[lbl] = np.array(pos, dtype=float)
+            # Driven by PlanExecutor like the ROS node: one retry per step, keyword replan.
+            executor = PlanExecutor(
+                'unstack', [{'action': 'pick_and_place', 'object': o, 'target': t}
+                            for o, t in UNSTACK_STEPS])
+            decision = executor.start()
+            while decision.kind in ('send', 'retry'):
+                step = decision.step
+                res = session.run_step(step['object'], step['target'])
+                unstack_steps.append(res)
+                reason_code = session._step_reason_code
+                if res['planner_result'] == 'timeout' and not reason_code:
+                    reason_code = 'timeout'
+                decision = executor.on_result(
+                    'success' if res['planner_result'] == 'success' else 'failure',
+                    reason_code=reason_code, reason=session._step_reason)
+                if decision.kind == 'replan':
+                    fresh_dets, _ = session.capture_observation()
+                    decision = executor.apply_replan(keyword_replan(executor, fresh_dets))
+            unstack_done = decision.kind == 'done'
+
+            final_gts = [
+                evaluate_table_placement(
+                    obj_label, session.body_ids, session.layout_by_label,
+                    session.sim_client, target_xy=None)
+                for obj_label, _ in UNSTACK_STEPS
+            ]
+            for lbl in other_labels:
+                pos, orn = p.getBasePositionAndOrientation(
+                    session.body_ids[lbl], physicsClientId=session.sim_client)
+                drift = float(np.linalg.norm(
+                    np.array(pos, dtype=float) - initial_other_pos[lbl]))
+                tilt_deg, upright = _tilt_and_upright(orn, session.layout_by_label[lbl])
+                ok = bool(drift <= DISTURB_MAX_DRIFT and upright)
+                if not ok:
+                    other_disturbed = True
+                disturb_details[lbl] = {
+                    'drift_m': drift, 'tilt_deg': tilt_deg, 'upright': upright, 'ok': ok,
+                }
+            gt_success = all(g['gt_success'] for g in final_gts) and not other_disturbed
+            planner_success = unstack_done
+        else:
+            gt_success = False
+            planner_success = False
+    finally:
+        session.close()
+
+    all_steps = build_steps + unstack_steps
+    all_warnings = [w for s in all_steps for w in s['timeout_warnings']]
+    xy_err = (float(np.max([s['xy_error'] for s in unstack_steps]))
+              if unstack_steps else 0.0)
+    return {
+        'scenario': 'unstack',
+        'layout': layout_mode,
+        'seed': seed,
+        'inject': inject_mode,
+        'task': ', '.join(f'{o} -> {t}' for o, t in UNSTACK_STEPS),
+        'build_steps': build_steps,
+        'steps': unstack_steps,
+        'setup_failed': setup_failed,
+        'other_disturbed': other_disturbed,
+        'disturb_details': disturb_details,
+        'planner_success': planner_success,
+        'gt_success': gt_success,
+        'agreement': bool(planner_success == gt_success) if not setup_failed else None,
+        'false_success': (
+            bool(planner_success and not gt_success) if not setup_failed else False
+        ),
+        'false_failure': (
+            bool((not planner_success) and gt_success) if not setup_failed else False
+        ),
+        'xy_error': xy_err,
+        'sim_time': float(sum(s['sim_time'] for s in all_steps)),
+        'timeout_warnings': all_warnings,
+    }
+
+
 def summarize_episodes(episodes: list[dict]) -> list[dict]:
     """Compute per-scenario summary metrics across episodes."""
     rows = []
@@ -896,6 +1090,34 @@ def summarize_episodes(episodes: list[dict]) -> list[dict]:
             'mean_true_object_height': float(np.mean(th)) if th else None,
             'mean_planner_place_z': float(np.mean(ppz)) if ppz else None,
             'mean_true_place_z': float(np.mean(tpz)) if tpz else None,
+        })
+
+    unstack_eps = [ep for ep in episodes if ep['scenario'] == 'unstack']
+    if unstack_eps:
+        n = len(unstack_eps)
+        setup_fail = sum(1 for ep in unstack_eps if ep.get('setup_failed'))
+        ran = [ep for ep in unstack_eps if not ep.get('setup_failed')]
+        n_ran = len(ran)
+        gt_ok = sum(1 for ep in ran if ep['gt_success'])
+        plan_ok = sum(1 for ep in ran if ep['planner_success'])
+        false_succ = sum(1 for ep in ran if ep['false_success'])
+        false_fail = sum(1 for ep in ran if ep['false_failure'])
+        disturbed = sum(1 for ep in ran if ep.get('other_disturbed'))
+        step_xy = [s['xy_error'] for ep in ran for s in ep['steps']]
+        rows.append({
+            'scenario': 'unstack',
+            'episodes': n,
+            'setup_failed_count': setup_fail,
+            'unstack_episodes': n_ran,
+            'gt_success_count': gt_ok,
+            'gt_success_rate': (gt_ok / n_ran) if n_ran else 0.0,
+            'planner_success_count': plan_ok,
+            'planner_success_rate': (plan_ok / n_ran) if n_ran else 0.0,
+            'false_successes': false_succ,
+            'false_failures': false_fail,
+            'other_disturbed_count': disturbed,
+            'mean_xy_error': float(np.mean(step_xy)) if step_xy else 0.0,
+            'max_xy_error': float(np.max(step_xy)) if step_xy else 0.0,
         })
     return rows
 
@@ -1012,6 +1234,27 @@ def print_summary(rows: list[dict], episodes: list[dict]) -> None:
                 f'{ph:>9} {th:>9} {ppz:>9} {tpz:>9}'
             )
 
+    unstack_rows = [r for r in rows if r['scenario'] == 'unstack']
+    if unstack_rows:
+        if std_rows or rec_rows or restack_rows:
+            print()
+        us_header = (
+            f"{'scenario':<10} {'n':>4} {'set_fail':>9} {'run_n':>6} {'GT%':>8} {'Plan%':>8} "
+            f"{'FalseSucc':>10} {'FalseFail':>10} {'Disturb':>8} "
+            f"{'MeanXY(m)':>10} {'MaxXY(m)':>10}"
+        )
+        print(us_header)
+        print('-' * len(us_header))
+        for r in unstack_rows:
+            print(
+                f"{r['scenario']:<10} {r['episodes']:>4} {r['setup_failed_count']:>9} "
+                f"{r['unstack_episodes']:>6} {100.0 * r['gt_success_rate']:>7.1f}% "
+                f"{100.0 * r['planner_success_rate']:>7.1f}% "
+                f"{r['false_successes']:>10} {r['false_failures']:>10} "
+                f"{r['other_disturbed_count']:>8} "
+                f"{r['mean_xy_error']:>10.4f} {r['max_xy_error']:>10.4f}"
+            )
+
     tip_rows = summarize_tip_by_yaw(episodes)
     if tip_rows:
         print('\nTip detection by yaw:')
@@ -1087,6 +1330,35 @@ def print_summary(rows: list[dict], episodes: list[dict]) -> None:
                     f"xy={s2['xy_error']:.4f}m dz={s2['gt_details']['dz']:.4f}m"
                 )
 
+    unstack_fails = [
+        ep for ep in episodes
+        if ep['scenario'] == 'unstack'
+        and (ep.get('setup_failed') or not ep['gt_success'] or ep.get('false_success'))
+    ]
+    if unstack_fails:
+        print('\nFailed/skipped unstack episodes:')
+        for ep in unstack_fails:
+            if ep.get('setup_failed'):
+                last_b = ep['build_steps'][-1] if ep.get('build_steps') else {}
+                print(
+                    f"  [unstack] seed={ep['seed']} setup_failed "
+                    f"step={last_b.get('object')}->{last_b.get('target')} "
+                    f"plan={last_b.get('planner_result')} gt={last_b.get('gt_success')} "
+                    f"reason={last_b.get('reason_code')}"
+                )
+            else:
+                step_str = '; '.join(
+                    f"{s['object']}->{s['target']}:plan={s['planner_result']}"
+                    f"({s.get('reason_code') or 'ok'}),gt={s['gt_success']},"
+                    f"xy={s['xy_error']:.4f}m,dz={s['gt_details']['dz']:.4f}m,"
+                    f"tilt={s['gt_details']['tilt_deg']:.1f}deg"
+                    for s in ep['steps']
+                )
+                print(
+                    f"  [unstack] seed={ep['seed']} disturbed={ep.get('other_disturbed')} "
+                    f"false_succ={ep.get('false_success')} | {step_str}"
+                )
+
 
 def _recovery_tasks() -> list[tuple[str, list[dict]]]:
     tasks = []
@@ -1108,7 +1380,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Headless PyBullet + PlannerNode harness.')
     parser.add_argument(
         '--scenario',
-        choices=('single', 'stack', 'recovery', 'restack', 'all'),
+        choices=('single', 'stack', 'recovery', 'restack', 'unstack', 'all'),
         default='all',
         help='Which scenario(s) to evaluate.',
     )
@@ -1184,6 +1456,9 @@ def main(argv: list[str] | None = None) -> int:
             if 'restack' in scenarios:
                 for inj in inject_modes:
                     episodes.append(run_restack_episode(args.layout, seed, inj))
+            if 'unstack' in scenarios:
+                for inj in inject_modes:
+                    episodes.append(run_unstack_episode(args.layout, seed, inj))
             if 'recovery' in scenarios:
                 for inj in inject_modes:
                     for cmd, steps in _recovery_tasks():
