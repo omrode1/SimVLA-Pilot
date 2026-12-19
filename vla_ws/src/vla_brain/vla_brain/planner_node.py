@@ -302,7 +302,8 @@ def _extent_changed(cur_extent, ref_extent):
 
 def check_placement_with_code(obj_pos, obj_top_z, target_pos, target_extent, object_height,
                               obj_extent=None, expected_extent=None,
-                              obj_oriented_extent=None, expected_oriented_extent=None):
+                              obj_oriented_extent=None, expected_oriented_extent=None,
+                              xy_tol=None):
     """
     3D placement check returning a failure reason_code alongside the human reason.
 
@@ -312,7 +313,9 @@ def check_placement_with_code(obj_pos, obj_top_z, target_pos, target_extent, obj
     dx = obj_pos[0] - target_pos[0]
     dy = obj_pos[1] - target_pos[1]
     err = float(np.hypot(dx, dy))
-    if target_extent is not None:
+    if xy_tol is not None:
+        tol = [float(xy_tol), float(xy_tol)]
+    elif target_extent is not None:
         tol = [max(e / 2.0 - VERIFY_XY_MARGIN, VERIFY_MIN_XY_TOL) for e in target_extent[:2]]
     else:
         tol = [VERIFY_MIN_XY_TOL, VERIFY_MIN_XY_TOL]
@@ -337,6 +340,125 @@ PLACE_FREE_MIN_RATIO = 2.0   # target top must be this many object widths wide t
 PLACE_FINGER_CLEARANCE = 0.03  # m, extra gap to neighbours for the open fingers
 PLACE_EDGE_MARGIN = 0.01     # m, keep the object this far inside the target's top face
 PLACE_GRID = 9               # candidate spots per axis on the target's top face
+
+TABLE_TARGET = 'table'
+# Workspace bounds mirror vla_simulation.scene.random_layout / is_position_free.
+TABLE_X_RANGE = (0.35, 0.65)
+TABLE_Y_RANGE = (-0.30, -0.02)
+TABLE_BASE_CLEARANCE = 0.25
+TABLE_MAX_RADIUS = 0.78
+TABLE_GRID_STEP = 0.02       # m, candidate spacing inside the table workspace
+TABLE_LARGE_EXTENT = 0.15    # m, objects at least this wide use rectangular clearance
+TABLE_VERIFY_XY_TOL = 0.025  # m, xy tolerance when verifying placement on a chosen table spot
+TABLE_DEPTH_STRIDE = 4       # px, subsampling stride for depth obstacle check
+TABLE_DEPTH_MIN_Z = 0.015    # m, ignore floor plane points below this height
+TABLE_DEPTH_MAX_Z = 0.25     # m, ignore points above hover height
+
+
+def _table_depth_obstacles(obj_pos, obj_r, depth_image):
+    """Extract subsampled 3D obstacle points around the table workspace from depth_image."""
+    h, w = depth_image.shape[:2]
+    vs, us = np.mgrid[0:h:TABLE_DEPTH_STRIDE, 0:w:TABLE_DEPTH_STRIDE]
+    ds = depth_image[vs, us]
+    valid = np.isfinite(ds) & (ds > camera_model.NEAR) & (ds < 2.0)
+    if not np.any(valid):
+        return np.empty((0, 3), dtype=np.float64)
+    pts = camera_model.backproject(us[valid], vs[valid], ds[valid])
+    pad = GRIPPER_HALF_Y + 0.03
+    keep = (
+        (pts[:, 2] > TABLE_DEPTH_MIN_Z)
+        & (pts[:, 2] < TABLE_DEPTH_MAX_Z)
+        & (pts[:, 0] >= TABLE_X_RANGE[0] - pad)
+        & (pts[:, 0] <= TABLE_X_RANGE[1] + pad)
+        & (pts[:, 1] >= TABLE_Y_RANGE[0] - pad)
+        & (pts[:, 1] <= TABLE_Y_RANGE[1] + pad)
+    )
+    pts = pts[keep]
+    if pts.shape[0] == 0:
+        return pts
+    r_excl = obj_r + TARGET_EXCLUSION_PAD
+    d_obj = np.hypot(pts[:, 0] - float(obj_pos[0]), pts[:, 1] - float(obj_pos[1]))
+    return pts[d_obj > r_excl]
+
+
+def _table_obstacle_gap(x, y, obj_r, obs):
+    """Return signed clearance (m) between an object circle at (x, y) and an obstacle."""
+    ox, oy, hx, hy, is_box = obs
+    if is_box:
+        cx = abs(x - ox) - (hx + obj_r)
+        cy = abs(y - oy) - (hy + obj_r)
+        if cx > 0.0 or cy > 0.0:
+            return float(np.hypot(max(cx, 0.0), max(cy, 0.0)))
+        return float(max(cx, cy))
+    orad = max(hx, hy)
+    return float(np.hypot(x - ox, y - oy) - orad - obj_r)
+
+
+def choose_table_xy(obj_pos, obj_extent, detections, exclude=(),
+                    depth_image=None, place_target_z=0.03):
+    """
+    Pick a free floor (x, y) inside the reachable workspace for target 'table'.
+
+    Avoids the platform, every non-excluded detection's footprint (requiring
+    clearance >= PLACE_FINGER_CLEARANCE beyond object half-width when possible,
+    falling back to the closest non-overlapping spot with largest clearance), and
+    unlabelled 3D depth obstacles (e.g. a white cup missed by colour perception)
+    against the Z-tiered yaw-0 gripper footprint. Prefers candidates close to
+    obj_pos's current xy. Returns None if no non-overlapping reachable spot exists.
+    """
+    ref_x, ref_y = float(obj_pos[0]), float(obj_pos[1])
+    obj_r = (max(float(e) for e in obj_extent[:2]) / 2.0
+             if obj_extent is not None and len(obj_extent) >= 2 else 0.025)
+    obstacles = []
+    for label, det in detections.items():
+        if label in exclude or not isinstance(det, dict) or det.get('position') is None:
+            continue
+        ox, oy = float(det['position'][0]), float(det['position'][1])
+        ext = det.get('extent')
+        if ext is not None and len(ext) >= 2:
+            hx, hy = float(ext[0]) / 2.0, float(ext[1]) / 2.0
+            is_box = max(float(ext[0]), float(ext[1])) >= TABLE_LARGE_EXTENT
+        else:
+            hx = hy = NEIGHBOUR_DEFAULT_RADIUS
+            is_box = False
+        obstacles.append((ox, oy, hx, hy, is_box))
+
+    obs_pts = (_table_depth_obstacles(obj_pos, obj_r, depth_image)
+               if depth_image is not None else np.empty((0, 3), dtype=np.float64))
+    has_depth = obs_pts.shape[0] > 0
+
+    nx = int(round((TABLE_X_RANGE[1] - TABLE_X_RANGE[0]) / TABLE_GRID_STEP)) + 1
+    ny = int(round((TABLE_Y_RANGE[1] - TABLE_Y_RANGE[0]) / TABLE_GRID_STEP)) + 1
+    xs = np.linspace(TABLE_X_RANGE[0], TABLE_X_RANGE[1], nx)
+    ys = np.linspace(TABLE_Y_RANGE[0], TABLE_Y_RANGE[1], ny)
+    best_clear = None
+    best_clear_dist = float('inf')
+    best_fallback = None
+    best_fallback_key = (-float('inf'), float('inf'))
+
+    for x in xs:
+        for y in ys:
+            r_base = float(np.hypot(x, y))
+            if r_base < TABLE_BASE_CLEARANCE or r_base > TABLE_MAX_RADIUS:
+                continue
+            gap = (min(_table_obstacle_gap(x, y, obj_r, obs) for obs in obstacles)
+                   if obstacles else float('inf'))
+            if has_depth:
+                grip_clr = _point_clearance((x, y), 0.0, place_target_z, obs_pts)
+                if grip_clr < GRIPPER_CLEARANCE_MARGIN:
+                    gap = min(gap, grip_clr)
+            dist = float(np.hypot(x - ref_x, y - ref_y))
+            if gap >= PLACE_FINGER_CLEARANCE:
+                if dist < best_clear_dist:
+                    best_clear = [float(x), float(y)]
+                    best_clear_dist = dist
+            elif gap > 0.0:
+                key = (gap, -dist)
+                if key > best_fallback_key:
+                    best_fallback = [float(x), float(y)]
+                    best_fallback_key = key
+
+    return best_clear if best_clear is not None else best_fallback
 
 
 def choose_place_xy(target_pos, target_extent, obj_extent, detections, exclude=()):
@@ -615,19 +737,35 @@ class PlannerNode(Node):
                     obj_name, oriented_extent)
                 self.object_pos = [xy[0], xy[1], grasp_z(grasp_height)]
 
-        tgt = detections.get(tgt_name)
-        if tgt is not None:
-            if tgt['position'] is not None:
-                self.target_pos = list(tgt['position'][:2]) + [tgt['top_z']]
-                self.target_info = {'source': '3d', 'extent': tgt['extent'],
-                                    'pixel': tgt['pixel']}
-            else:
-                u, v = tgt['pixel']
-                depth_m = self.get_depth_at(u, v, k=2)
-                world = self.pixel_to_world(u, v, plane_z=0.04, depth_m=depth_m)
-                if world:
-                    self.target_pos = world
-                    self.target_info = {'source': '2d', 'extent': None, 'pixel': [u, v]}
+        if tgt_name == TABLE_TARGET:
+            if self.object_pos is not None:
+                all_dets = {**self.detect_ema, **detections}
+                chosen = choose_table_xy(
+                    self.object_pos[:2], self.object_extent, all_dets, exclude=(obj_name,),
+                    depth_image=self.depth_image,
+                    place_target_z=place_z(0.0, self.object_height))
+                if chosen is not None:
+                    self.target_pos = [chosen[0], chosen[1], 0.0]
+                    self.place_xy = [chosen[0], chosen[1]]
+                    self.target_info = {
+                        'source': 'table',
+                        'extent': [2.0 * TABLE_VERIFY_XY_TOL, 2.0 * TABLE_VERIFY_XY_TOL],
+                        'pixel': None,
+                    }
+        else:
+            tgt = detections.get(tgt_name)
+            if tgt is not None:
+                if tgt['position'] is not None:
+                    self.target_pos = list(tgt['position'][:2]) + [tgt['top_z']]
+                    self.target_info = {'source': '3d', 'extent': tgt['extent'],
+                                        'pixel': tgt['pixel']}
+                else:
+                    u, v = tgt['pixel']
+                    depth_m = self.get_depth_at(u, v, k=2)
+                    world = self.pixel_to_world(u, v, plane_z=0.04, depth_m=depth_m)
+                    if world:
+                        self.target_pos = world
+                        self.target_info = {'source': '2d', 'extent': None, 'pixel': [u, v]}
 
         if self.object_pos and self.target_pos:
             all_dets = {**self.detect_ema, **detections}
@@ -637,11 +775,12 @@ class PlannerNode(Node):
                 obj_extent=self.object_extent,
                 pick_z=self.object_pos[2])
             self.pick_yaw = self._best_pick_yaw(self.object_pos, desired_yaw)
-            self.place_xy = list(self.target_pos[:2])
-            if self.target_info.get('source') == '3d':
-                self.place_xy = choose_place_xy(
-                    self.target_pos, self.target_info.get('extent'), self.object_extent,
-                    all_dets, exclude=(obj_name, tgt_name))
+            if self.target_info.get('source') != 'table':
+                self.place_xy = list(self.target_pos[:2])
+                if self.target_info.get('source') == '3d':
+                    self.place_xy = choose_place_xy(
+                        self.target_pos, self.target_info.get('extent'), self.object_extent,
+                        all_dets, exclude=(obj_name, tgt_name))
             self.get_logger().info(
                 f'Located {obj_name} (height {self.object_height:.3f}, '
                 f'yaw {np.degrees(self.pick_yaw):.0f} deg) grasp at '
@@ -656,13 +795,15 @@ class PlannerNode(Node):
             return  # keep waiting; the control loop fails after VERIFY_TIMEOUT
         info = self.target_info or {}
         # The target pose comes from LOCATING: a stacked object hides its target's top.
-        if obj['position'] is not None and info.get('source') == '3d':
+        if obj['position'] is not None and info.get('source') in ('3d', 'table'):
+            xy_tol = TABLE_VERIFY_XY_TOL if info.get('source') == 'table' else None
             result, reason, err, code = check_placement_with_code(
                 obj['position'], obj['top_z'], self.target_pos,
                 info.get('extent'), self.object_height,
                 obj_extent=obj.get('extent'), expected_extent=self.reference_extent,
                 obj_oriented_extent=obj.get('oriented_extent'),
-                expected_oriented_extent=self.reference_oriented_extent)
+                expected_oriented_extent=self.reference_oriented_extent,
+                xy_tol=xy_tol)
             self.finish(result, f'{result.upper()}: placement check', reason, err,
                         reason_code=code)
             return
@@ -786,6 +927,8 @@ class PlannerNode(Node):
                     code, reason = 'not_found', f'{obj_name} and {tgt_name} not visible'
                 elif self.object_pos is None:
                     code, reason = 'not_found', f'{obj_name} not visible'
+                elif tgt_name == TABLE_TARGET:
+                    code, reason = 'target_not_found', 'no free spot on table'
                 else:
                     code, reason = 'target_not_found', f'{tgt_name} not visible'
                 self.finish('failure', 'Could not locate object/target; giving up.',

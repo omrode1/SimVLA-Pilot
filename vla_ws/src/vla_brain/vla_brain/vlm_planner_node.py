@@ -21,7 +21,8 @@ from std_msgs.msg import String
 
 from vla_brain.llm_node import parse_command
 from vla_brain.plan_executor import PlanExecutor
-from vla_brain.vlm_planner import keyword_replan, OllamaPlanner, Plan, validate_plan
+from vla_brain.vlm_planner import (
+    keyword_replan, OllamaPlanner, order_for_clearance, Plan, validate_plan)
 
 DETECTIONS_MAX_AGE = 2.0      # s; older detections are not trusted for planning
 STEP_ACK_TIMEOUT = 15.0       # s for planner_node to accept a published step
@@ -292,6 +293,12 @@ class VLMPlannerNode(Node):
 
         if appended:
             self.get_logger().warn(f'Replan left out {appended}; appended them.')
+            with self.lock:
+                if self.busy and self.plan_executor is executor:
+                    ordered, err = order_for_clearance(executor.remaining_steps, detections)
+                    if not err and ordered is not None:
+                        executor.steps[executor.index:] = ordered
+                        queued = list(executor.remaining_steps)
             reply = f'{reply} (kept the remaining requested steps)'.strip()
         replan_obj = Plan(True, queued, reply, source)
         self.respond('accepted', reply, replan_obj)
