@@ -132,7 +132,7 @@ def test_prompt_examples_do_not_use_real_labels_and_describe_table():
             f'real label {label!r} leaked into prompt/examples')
 
 
-def test_build_messages_includes_on_line_only_when_stacked():
+def test_plan_messages_include_on_line_only_when_stacked():
     stacked_msgs = build_messages('unstack the tower on the platform', STACK_SCENE)
     assert 'On: cyan_cube on red_cube, orange_cube on cyan_cube, red_cube on blue_platform' in (
         stacked_msgs[-1]['content'])
@@ -146,8 +146,8 @@ def test_build_messages_includes_on_line_only_when_stacked():
 
     replan_msgs = build_replan_messages(
         'unstack', [], step('orange_cube', 'table'), 'dropped', 'lost', STACK_SCENE)
-    assert 'On: cyan_cube on red_cube, orange_cube on cyan_cube, red_cube on blue_platform' in (
-        replan_msgs[-1]['content'])
+    # Replans get no On: line (it made qwen2.5vl:3b drop the last step of a tower replan).
+    assert 'On:' not in replan_msgs[-1]['content']
 
 
 # ------------------------------------------------ infer_support & clearance
