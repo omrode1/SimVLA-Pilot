@@ -206,7 +206,8 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   from the 3D detections: never pick a covered object or place onto a covered one; reorder top-down when
   a later step moves the blocker *elsewhere*, insert "blocker -> table" for a covered pick to the table,
   otherwise reject. Unstack requests ("unstack", "off" without a new target) are planned in code
-  (`unstack_steps`) from the detected stack: qwen2.5vl:3b rebuilt the tower in another order every time.
+  (`unstack_steps`) from the detected stack: qwen2.5vl:3b rebuilt the tower in another order every time. Plan prompts get an `On:` line
+  (`describe_support`); replan prompts do not (it made the model drop the last tower step).
 - **Oriented footprint and real heights (#9)**: perception adds `oriented_extent` [long, short] and
   `yaw` (minAreaRect after an IQR fence on the top-surface points); the fallen check compares oriented
   footprints when both are present (the axis-aligned extent missed cylinders tipped at 30-60 deg yaw:
@@ -234,9 +235,10 @@ As of 2026-12-19 (#17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + ev
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
 - #17 unstack (captain re-run): 16/16 unstacked when the 3-high stack built (100%, 0 false successes,
   nothing disturbed); building it failed 4/20 (cylinder onto the 2nd cube off by 9-13 cm). No regression:
-  single 30/30, stack 10/10, recovery drop/nudge/move 20/20 each, tip 0 false "done". VLM eval on the CPU
-  alias 24/26 (table cases 5/5; "both cubes" now comes back in swapped order, same outcome; the tower
-  replan omission is pre-existing and the completeness guard covers it). Demo E2E not run yet (GPU busy).
+  single 30/30, stack 10/10, recovery drop/nudge/move 20/20 each, tip 0 false "done". VLM eval on GPU
+  26/26 (2 runs; table cases 5/5). Replan prompts carry no `On:` line: with it the 3B model dropped the
+  last step of the tower replan (6/7). ROS demo E2E: red -> platform, cyan -> red, orange -> cyan, then
+  "unstack orange cyan and red off the blue platform" -> done, all three on the table (ground truth), 80 s.
 - #12 SmolVLA (smolvla_base, frozen vision, expert-only, 20k steps x batch 8 = 3.2 epochs, 4 h local):
   loss 2.37 -> 0.07. Closed loop, eval layouts, all 5 tasks: step 5k 1/20, 10k 0/20, **20k 1/50 (2%)**
   (reached object xy < 3 cm 23/50, lifted 1/50, median closest EE-object 7.7 cm). Behaviour: goes to the
