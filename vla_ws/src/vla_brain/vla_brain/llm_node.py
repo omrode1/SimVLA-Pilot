@@ -13,13 +13,29 @@ OBJECTS = {
 }
 TARGETS = {
     'blue platform': 'blue_platform',
+    'on the table': 'table',
+    'onto the table': 'table',
+    'to the table': 'table',
 }
 
 
 def parse_command(command):
     """Keyword-based mock parser (to be replaced by a VLM planner)."""
     command = command.lower()
-    if 'pick' not in command or 'place' not in command:
+    if ' off ' in command:
+        obj_part = command.split(' off ', 1)[0]
+        obj = next((v for k, v in OBJECTS.items() if k in obj_part), 'unknown')
+        if obj == 'unknown':
+            return {'action': 'unknown'}
+        return {'action': 'pick_and_place', 'object': obj, 'target': 'table'}
+    if 'unstack' in command:
+        obj = next((v for k, v in OBJECTS.items() if k in command), 'unknown')
+        if obj == 'unknown':
+            return {'action': 'unknown'}
+        return {'action': 'pick_and_place', 'object': obj, 'target': 'table'}
+    has_table = any(k in command for k in ('on the table', 'onto the table', 'to the table'))
+    has_move_verb = any(v in command for v in ('put', 'place', 'move', 'take', 'pick'))
+    if not (('pick' in command and 'place' in command) or (has_table and has_move_verb)):
         return {'action': 'unknown'}
     obj = next((v for k, v in OBJECTS.items() if k in command), 'unknown')
     tgt = next((v for k, v in TARGETS.items() if k in command), 'unknown')
