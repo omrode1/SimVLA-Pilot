@@ -132,7 +132,6 @@ You receive:
   table = put it down on a free spot of the table (always allowed as a target, never an object).
 - Poses: current 3D positions and top heights (top_z) of those objects (and maybe the
   camera image).
-- On (when shown): which object is currently resting on which support.
 - Original request: what the user originally asked for.
 - Completed steps: steps that already succeeded (do not repeat them unless Poses shows
   the object is no longer on its target).
@@ -458,7 +457,7 @@ def order_for_clearance(steps, detections, heights=None):
 
 
 def _format_replan_prompt(command, history, failed_step, reason_code, reason,
-                          objects_text, poses_text, on_text=''):
+                          objects_text, poses_text):
     completed = []
     history_parts = []
     for i, entry in enumerate(history or [], start=1):
@@ -472,11 +471,9 @@ def _format_replan_prompt(command, history, failed_step, reason_code, reason,
 
     code = reason_code or 'unknown'
     failure_detail = f'{code}: {reason}' if reason else code
-    on_line = f'On: {on_text}\n' if on_text else ''
     return (
         f'Objects: {objects_text}\n'
         f'Poses: {poses_text}\n'
-        f'{on_line}'
         f'Original request: {command}\n'
         f'Completed steps: {", ".join(completed) if completed else "none"}\n'
         f'History: {"; ".join(history_parts) if history_parts else "none"}\n'
@@ -486,7 +483,12 @@ def _format_replan_prompt(command, history, failed_step, reason_code, reason,
 
 def build_replan_messages(command, history, failed_step, reason_code, reason,
                           detections, image_jpeg=None):
-    """Build Ollama chat messages to replan the remaining task from the current scene."""
+    """
+    Build Ollama chat messages to replan the remaining task from the current scene.
+
+    No On: line here: with it qwen2.5vl:3b dropped the last step of a tower replan,
+    and the executor reorders the remaining steps for clearance anyway.
+    """
     messages = [{'role': 'system', 'content': REPLAN_SYSTEM_PROMPT}]
     for req, hist, f_step, r_code, rsn, obj_text, pos_text, answer in REPLAN_EXAMPLES:
         messages.append({
@@ -499,8 +501,7 @@ def build_replan_messages(command, history, failed_step, reason_code, reason,
         'role': 'user',
         'content': _format_replan_prompt(
             command, history, failed_step, reason_code, reason,
-            describe_scene(detections), describe_poses(detections),
-            on_text=describe_support(detections)),
+            describe_scene(detections), describe_poses(detections)),
     }
     if image_jpeg is not None:
         user['images'] = [base64.b64encode(image_jpeg).decode('ascii')]
