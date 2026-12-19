@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/policy_eval/eval_smolvla.py (pytest or plain python)."""
+
+import os
+import sys
+
+THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if THIS_DIR not in sys.path:
+    sys.path.insert(0, THIS_DIR)
+
+import eval_smolvla as ev  # noqa: E402
+import numpy as np  # noqa: E402
+
+
+def test_parse_seeds() -> None:
+    """Seed parser handles single values, ranges, and comma-separated specs."""
+    assert ev.parse_seeds('0') == [0]
+    assert ev.parse_seeds('0-3') == [0, 1, 2, 3]
+    assert ev.parse_seeds('0-1, 5, 7-8') == [0, 1, 5, 7, 8]
+    try:
+        ev.parse_seeds('5-2')
+        raise AssertionError('Expected ValueError for reversed range')
+    except ValueError:
+        pass
+
+
+def test_build_task_list() -> None:
+    """Task lists match platform (3), stack (2), and all (5) definitions."""
+    plat = ev.build_task_list('platform')
+    stack = ev.build_task_list('stack')
+    all_t = ev.build_task_list('all')
+    assert len(plat) == 3
+    assert all(t['target'] == 'blue_platform' for t in plat)
+    assert len(stack) == 2
+    assert {(t['object'], t['target']) for t in stack} == {
+        ('red_cube', 'green_cube'),
+        ('green_cube', 'red_cube'),
+    }
+    assert len(all_t) == 5
+
+
+def test_action_to_joint_targets() -> None:
+    """Gripper command >= 0.5 closes to 0.0; < 0.5 opens to 0.04."""
+    arm, fingers = ev.action_to_joint_targets(np.array([0, 1, 2, 3, 4, 5, 6, 1.0], np.float32))
+    assert arm == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    assert fingers == [0.0, 0.0]
+    _, fingers_open = ev.action_to_joint_targets(np.array([0] * 7 + [0.0], np.float32))
+    assert fingers_open == [0.04, 0.04]
+    _, fingers_mid = ev.action_to_joint_targets(np.array([0] * 7 + [0.49], np.float32))
+    assert fingers_mid == [0.04, 0.04]
+    _, fingers_hi = ev.action_to_joint_targets(np.array([0] * 7 + [0.5], np.float32))
+    assert fingers_hi == [0.0, 0.0]
+
+
+def test_build_policy_observation() -> None:
+    """Observation dict converts uint8 HWC RGB to float32 CHW in [0, 1]."""
+    front = np.full((224, 224, 3), 255, dtype=np.uint8)
+    wrist = np.zeros((224, 224, 3), dtype=np.uint8)
+    state = np.arange(8, dtype=np.float32) * 0.1
+    obs = ev.build_policy_observation(front, wrist, state, 'put the red cube on the blue platform')
+    assert tuple(obs['observation.images.front'].shape) == (3, 224, 224)
+    assert tuple(obs['observation.images.wrist'].shape) == (3, 224, 224)
+    assert str(obs['observation.images.front'].dtype) == 'torch.float32'
+    assert abs(float(obs['observation.images.front'].max()) - 1.0) < 1e-6
+    assert abs(float(obs['observation.images.wrist'].min()) - 0.0) < 1e-6
+    assert tuple(obs['observation.state'].shape) == (8,)
+    assert obs['task'] == 'put the red cube on the blue platform'
+
+
+def test_sim_cameras_and_evaluate_placement() -> None:
+    """Headless PolicyEvalSim spawns, settles, renders 224x224 RGB, and evaluates."""
+    from vla_simulation.scene import DEFAULT_LAYOUT
+
+    layout = [dict(obj) for obj in DEFAULT_LAYOUT]
+    sim = ev.PolicyEvalSim(layout)
+    try:
+        sim.settle(0.1)
+        front, wrist = sim.render_cameras()
+        state = sim.measure_state()
+        assert front.shape == (224, 224, 3) and front.dtype == np.uint8
+        assert wrist.shape == (224, 224, 3) and wrist.dtype == np.uint8
+        assert state.shape == (8,) and state.dtype == np.float32
+        assert state[7] > 0.07  # fingers start open (~0.08 m)
+        gt = sim.evaluate('red_cube', 'blue_platform')
+        assert gt['gt_success'] is False
+        assert gt['upright'] is True
+    finally:
+        sim.close()
+
+
+def test_summarize_results() -> None:
+    """Summary aggregates overall and per-task-type metrics accurately."""
+    eps = [
+        {'task_type': 'platform', 'gt_success': True, 'sim_time': 10.0, 'wall_time': 2.0},
+        {'task_type': 'platform', 'gt_success': False, 'sim_time': 40.0, 'wall_time': 8.0},
+        {'task_type': 'stack', 'gt_success': True, 'sim_time': 20.0, 'wall_time': 4.0},
+    ]
+    s = ev.summarize_results(eps)
+    assert s['overall']['n'] == 3
+    assert s['overall']['success'] == 2
+    assert s['by_task_type']['platform']['success_pct'] == 50.0
+    assert s['by_task_type']['stack']['success_pct'] == 100.0
+    table = ev.format_summary_table(s)
+    assert 'platform' in table and 'overall' in table
+
+
+def main() -> int:
+    """Run all test functions without requiring pytest."""
+    tests = [
+        test_parse_seeds,
+        test_build_task_list,
+        test_action_to_joint_targets,
+        test_build_policy_observation,
+        test_sim_cameras_and_evaluate_placement,
+        test_summarize_results,
+    ]
+    for fn in tests:
+        fn()
+        print(f'PASS {fn.__name__}')
+    print(f'All {len(tests)} tests passed.')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
