@@ -298,6 +298,103 @@ def test_scenario_all_excludes_restack(monkeypatch):
     assert 'restack' not in called
 
 
+def test_couple_panda_fingers_centers_off_centre_grasp():
+    import numpy as np
+    import pybullet as p
+    import pybullet_data
+    from vla_brain.planner_node import EE_LINK, GRASP_EMPTY_WIDTH
+    from vla_simulation.simulation_node import (
+        couple_panda_fingers,
+        FINGER_FORCE,
+        FINGER_POSITION_GAIN,
+        FINGER_VELOCITY_GAIN,
+        HOME_JOINTS,
+        MOTOR_FORCE,
+        MOTOR_POSITION_GAIN,
+        MOTOR_VELOCITY_GAIN,
+        NUM_ARM_JOINTS,
+    )
+
+    client = p.connect(p.DIRECT)
+    try:
+        p.setAdditionalSearchPath(pybullet_data.getDataPath(), physicsClientId=client)
+        p.setGravity(0, 0, -9.81, physicsClientId=client)
+        p.loadURDF('plane.urdf', physicsClientId=client)
+        robot = p.loadURDF('franka_panda/panda.urdf', useFixedBase=True, physicsClientId=client)
+        for i, q in enumerate(HOME_JOINTS):
+            p.resetJointState(robot, i, q, physicsClientId=client)
+        finger_joints = [9, 10]
+        for i in finger_joints:
+            p.resetJointState(robot, i, 0.04, physicsClientId=client)
+            p.changeDynamics(robot, i, lateralFriction=2.0, spinningFriction=0.1,
+                             physicsClientId=client)
+        couple_panda_fingers(robot, finger_joints, client_id=client)
+
+        vs = p.createVisualShape(p.GEOM_CYLINDER, radius=0.025, length=0.05,
+                                 physicsClientId=client)
+        cs = p.createCollisionShape(p.GEOM_CYLINDER, radius=0.025, height=0.05,
+                                    physicsClientId=client)
+        obj = p.createMultiBody(0.1, cs, vs, [0.5, 0.008, 0.025], physicsClientId=client)
+        p.changeDynamics(obj, -1, lateralFriction=1.0, spinningFriction=0.001,
+                         rollingFriction=0.001, physicsClientId=client)
+
+        q_pick = p.calculateInverseKinematics(
+            robot, EE_LINK, [0.5, 0.0, 0.022], p.getQuaternionFromEuler([np.pi, 0, 0]),
+            residualThreshold=0.001, maxNumIterations=100,
+            physicsClientId=client)[:NUM_ARM_JOINTS]
+        for i, q in enumerate(q_pick):
+            p.resetJointState(robot, i, q, physicsClientId=client)
+        p.setJointMotorControlArray(
+            robot, list(range(NUM_ARM_JOINTS)), p.POSITION_CONTROL, q_pick,
+            forces=[MOTOR_FORCE] * NUM_ARM_JOINTS,
+            positionGains=[MOTOR_POSITION_GAIN] * NUM_ARM_JOINTS,
+            velocityGains=[MOTOR_VELOCITY_GAIN] * NUM_ARM_JOINTS,
+            physicsClientId=client)
+        p.setJointMotorControlArray(
+            robot, finger_joints, p.POSITION_CONTROL, [0.0, 0.0],
+            forces=[FINGER_FORCE] * 2,
+            positionGains=[FINGER_POSITION_GAIN] * 2,
+            velocityGains=[FINGER_VELOCITY_GAIN] * 2,
+            physicsClientId=client)
+        for _ in range(180):
+            p.stepSimulation(physicsClientId=client)
+        f1, f2 = [p.getJointState(robot, i, physicsClientId=client)[0] for i in finger_joints]
+        assert abs(f1 - f2) < 0.002
+        obj_pos = p.getBasePositionAndOrientation(obj, physicsClientId=client)[0]
+        ee_pos = p.getLinkState(robot, EE_LINK, computeForwardKinematics=True,
+                                physicsClientId=client)[4]
+        assert abs(obj_pos[1] - ee_pos[1]) < 0.002
+
+        # Transport sideways: object must stay centred rather than sliding to a stop.
+        q_move = p.calculateInverseKinematics(
+            robot, EE_LINK, [0.5, 0.30, 0.25], p.getQuaternionFromEuler([np.pi, 0, 0]),
+            residualThreshold=0.001, maxNumIterations=100,
+            physicsClientId=client)[:NUM_ARM_JOINTS]
+        p.setJointMotorControlArray(
+            robot, list(range(NUM_ARM_JOINTS)), p.POSITION_CONTROL, q_move,
+            forces=[MOTOR_FORCE] * NUM_ARM_JOINTS,
+            positionGains=[MOTOR_POSITION_GAIN] * NUM_ARM_JOINTS,
+            velocityGains=[MOTOR_VELOCITY_GAIN] * NUM_ARM_JOINTS,
+            physicsClientId=client)
+        for _ in range(360):
+            p.stepSimulation(physicsClientId=client)
+        f1, f2 = [p.getJointState(robot, i, physicsClientId=client)[0] for i in finger_joints]
+        assert abs(f1 - f2) < 0.002
+        obj_pos = p.getBasePositionAndOrientation(obj, physicsClientId=client)[0]
+        ee_pos = p.getLinkState(robot, EE_LINK, computeForwardKinematics=True,
+                                physicsClientId=client)[4]
+        assert abs(obj_pos[1] - ee_pos[1]) < 0.003
+
+        # Empty grasp must still close below GRASP_EMPTY_WIDTH.
+        p.removeBody(obj, physicsClientId=client)
+        for _ in range(120):
+            p.stepSimulation(physicsClientId=client)
+        f1, f2 = [p.getJointState(robot, i, physicsClientId=client)[0] for i in finger_joints]
+        assert max(f1, f2) < GRASP_EMPTY_WIDTH
+    finally:
+        p.disconnect(client)
+
+
 def test_inject_tip_cylinder_only_and_seeded_yaw():
     was_ok = sim_harness.rclpy.ok()
     if not was_ok:

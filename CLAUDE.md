@@ -176,6 +176,12 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   friction pinned them open and grasps only "worked" by luck during the lift.
 - **Separate finger gains in the sim** (`FINGER_*`): arm gains are deliberately soft (anti-buzz);
   with the same gains the gripper took ~4 s to close and shoved objects.
+- **Coupled fingers (#19)**: PyBullet ignores the URDF `<mimic>`, so the two Panda fingers were
+  independent; both motors saturate at `FINGER_FORCE` on a held object, nothing centres it, and it
+  slid up to 1.5 cm sideways in the grip (towards one stop), then the retreat clipped it: 4/20 third-level
+  placements fell off. `couple_panda_fingers` adds a `JOINT_GEAR` constraint (q1 == q2, like the real
+  rack-and-pinion) in the ROS sim and the harness. The SmolVLA eval sim (`PolicyEvalSim`) and the #11
+  demos are still uncoupled: couple both when demos are regenerated.
 - **RETREATING state** (straight up after release): going straight home dragged placed objects 7–8 cm.
 - **Verification by EMA reset**: detections are re-collected fresh on entering VERIFYING.
 - **3D perception (#3)**: object positions are the centre of the *top surface* (largest colour blob or
@@ -229,10 +235,13 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-19 (#17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+As of 2026-12-20 (#19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
 - #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
   ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
+- #19 coupled fingers: unstack 20/20 incl. the 3-high build (was 16/20 builds), 0 false successes,
+  nothing disturbed; third-level xy error mean 2.2 mm (was 9-13 cm misses). single 60/60, stack 20/20,
+  restack 20/20, recovery seeds 0-9 0 false "done". Level-1 error dropped 1.3 -> 0.7 cm.
 - #17 unstack (captain re-run): 16/16 unstacked when the 3-high stack built (100%, 0 false successes,
   nothing disturbed); building it failed 4/20 (cylinder onto the 2nd cube off by 9-13 cm). No regression:
   single 30/30, stack 10/10, recovery drop/nudge/move 20/20 each, tip 0 false "done". VLM eval on GPU
@@ -283,8 +292,6 @@ As of 2026-12-19 (#17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + ev
    (absolute targets one frame ahead of a rate-limited expert = copycat of the state), unfreeze the
    vision encoder, perturbed starts / DAgger-style relabelling with the scripted expert, more data near
    the grasp, longer training. Re-evaluate with `eval_smolvla.py` (reached/lifted columns).
-10. Third-level stacking is unreliable: placing onto a cube that sits on another cube missed by 9-13 cm
-   in 4/20 unstack setups (the 2-high stack scenario is 20/20).
 
 Roadmap after that: LeRobot data engine (randomised scenes, scripted
 expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the

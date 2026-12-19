@@ -51,7 +51,38 @@ MOTOR_VELOCITY_GAIN = 1.2
 FINGER_FORCE = 40.0
 FINGER_POSITION_GAIN = 0.3
 FINGER_VELOCITY_GAIN = 1.0
+# Mechanical rack-and-pinion coupling of the Panda fingers (PyBullet ignores URDF <mimic>).
+FINGER_GEAR_RATIO = -1.0
+FINGER_GEAR_ERP = 0.2
+FINGER_GEAR_MAX_FORCE = 100.0
 NUM_ARM_JOINTS = 7
+
+
+def couple_panda_fingers(
+    robot_id: int,
+    finger_joints: list[int] | tuple[int, ...],
+    client_id: int = 0,
+) -> int:
+    """Couple the two Panda prismatic fingers so they move symmetrically (q1 == q2)."""
+    constraint_id = p.createConstraint(
+        robot_id,
+        finger_joints[0],
+        robot_id,
+        finger_joints[1],
+        jointType=p.JOINT_GEAR,
+        jointAxis=[0, 1, 0],
+        parentFramePosition=[0, 0, 0],
+        childFramePosition=[0, 0, 0],
+        physicsClientId=client_id,
+    )
+    p.changeConstraint(
+        constraint_id,
+        gearRatio=FINGER_GEAR_RATIO,
+        erp=FINGER_GEAR_ERP,
+        maxForce=FINGER_GEAR_MAX_FORCE,
+        physicsClientId=client_id,
+    )
+    return constraint_id
 
 
 class VLASimulationNode(Node):
@@ -86,6 +117,12 @@ class VLASimulationNode(Node):
                 self.movable_joints.append(i)
             if b'finger' in info[1]:
                 p.changeDynamics(self.robot_id, i, lateralFriction=2.0, spinningFriction=0.1)
+        if len(self.movable_joints) >= NUM_ARM_JOINTS + 2:
+            self.finger_gear_id = couple_panda_fingers(
+                self.robot_id,
+                self.movable_joints[NUM_ARM_JOINTS:NUM_ARM_JOINTS + 2],
+                client_id=self.physics_client,
+            )
 
         self.pending_scene_commands = collections.deque()
         self.scene_objects = {}
