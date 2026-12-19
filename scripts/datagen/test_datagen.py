@@ -90,18 +90,6 @@ def test_raw_episode_schema_validation():
         gd.validate_episode_arrays(front, wrist, state, action[:, :7])
 
 
-def test_action_mode_delta_round_trip():
-    state = np.random.default_rng(0).normal(size=(5, 8)).astype(np.float32)
-    action = np.random.default_rng(1).normal(size=(5, 8)).astype(np.float32)
-    absolute = tl.to_action_mode(state, action, 'absolute')
-    assert np.array_equal(absolute, action)
-    delta = tl.to_action_mode(state, action, 'delta')
-    assert np.allclose(delta[:, :7] + state[:, :7], action[:, :7])
-    assert np.array_equal(delta[:, 7], action[:, 7])
-    with pytest.raises(ValueError):
-        tl.to_action_mode(state, action, 'velocity')
-
-
 def test_find_raw_episodes_requires_json(tmp_path):
     """Verify find_raw_episodes discovers nested episodes and flags missing JSON."""
     w0 = tmp_path / 'w0'

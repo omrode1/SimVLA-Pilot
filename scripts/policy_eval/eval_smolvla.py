@@ -53,6 +53,10 @@ IMAGE_SIZE = 224
 EE_LINK = 11  # panda_grasptarget in pybullet_data's panda.urdf
 STATE_DIM = 8
 ACTION_DIM = 8
+# 'chunk': the arm part of every action in a predicted chunk is relative to the measured joints
+# at the chunk's first step (train_smolvla.py --chunk-relative). Per-frame deltas against the live
+# state were tried in run3 and fail even when replaying the expert (drift 0.2-0.44 rad, #12).
+ACTION_MODES = ('absolute', 'chunk')
 WRIST_FOV_DEG = 80.0
 WRIST_NEAR = 0.01
 WRIST_FAR = 2.0
@@ -135,25 +139,32 @@ def build_task_list(tasks_mode: str) -> list[dict[str, str]]:
     return tasks
 
 
+def chunk_relative(actions: np.ndarray, state: np.ndarray) -> np.ndarray:
+    """Return actions (..., 8) with the arm joints relative to state[:7]; gripper unchanged."""
+    out = np.array(actions, dtype=np.float32, copy=True)
+    out[..., :NUM_ARM_JOINTS] -= np.asarray(state, dtype=np.float32).reshape(-1)[:NUM_ARM_JOINTS]
+    return out
+
+
 def action_to_joint_targets(
     action: np.ndarray,
-    state: np.ndarray | None = None,
+    ref_state: np.ndarray | None = None,
     action_mode: str = 'absolute',
 ) -> tuple[list[float], list[float]]:
     """
     Convert a policy action float32[8] into (arm_targets[7], finger_targets[2]).
 
-    action_mode 'delta': the arm part is added to the measured joints in state (see
-    scripts/datagen/to_lerobot.py --action-mode).
+    action_mode 'chunk': the arm part is added to ref_state[:7], the measured joints at the
+    first step of the chunk this action belongs to.
     """
     arr = np.asarray(action, dtype=np.float32).reshape(-1)
     if arr.shape != (ACTION_DIM,):
         raise ValueError(f'Expected action shape ({ACTION_DIM},), got {arr.shape}')
     arm = arr[:NUM_ARM_JOINTS].astype(np.float64)
-    if action_mode == 'delta':
-        if state is None:
-            raise ValueError('delta actions need the measured state')
-        arm = arm + np.asarray(state, dtype=np.float64).reshape(-1)[:NUM_ARM_JOINTS]
+    if action_mode == 'chunk':
+        if ref_state is None:
+            raise ValueError('chunk-relative actions need the chunk-start state')
+        arm = arm + np.asarray(ref_state, dtype=np.float64).reshape(-1)[:NUM_ARM_JOINTS]
     elif action_mode != 'absolute':
         raise ValueError(f'Unknown action mode {action_mode!r}')
     arm_targets = [float(v) for v in arm]
@@ -163,6 +174,12 @@ def action_to_joint_targets(
         else FINGER_OPEN_TARGET
     )
     return arm_targets, [finger_target, finger_target]
+
+
+def policy_queue_empty(policy) -> bool:
+    """Return True when select_action will predict a new chunk (unused actions are queued)."""
+    from lerobot.utils.constants import ACTION
+    return len(policy._queues[ACTION]) == 0
 
 
 def build_policy_observation(
@@ -576,11 +593,14 @@ def run_episode(
         sim.settle(SETTLE_SIM_SECONDS)
         start_step_count = sim.step_count
         gt: dict[str, Any] = sim.evaluate(task['object'], task['target'])
+        chunk_start_state = None
         for step_idx in range(max_policy_steps):
             front_rgb, wrist_rgb = sim.render_cameras()
             state = sim.measure_state()
             states_log.append(state)
 
+            if chunk_start_state is None or policy_queue_empty(policy):
+                chunk_start_state = state
             obs = build_policy_observation(front_rgb, wrist_rgb, state, task['instruction'])
             obs = preprocessor(obs)
             with torch.inference_mode():
@@ -589,7 +609,8 @@ def run_episode(
             action = action_t.detach().to('cpu').numpy().reshape(-1).astype(np.float32)
             actions_log.append(action)
 
-            arm_targets, finger_targets = action_to_joint_targets(action, state, action_mode)
+            arm_targets, finger_targets = action_to_joint_targets(
+                action, chunk_start_state, action_mode)
             sim.apply_joint_targets(arm_targets, finger_targets)
             sim.step_physics(STEPS_PER_ACTION)
 
@@ -757,9 +778,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         '--action-mode',
-        choices=('absolute', 'delta'),
+        choices=ACTION_MODES,
         default='absolute',
-        help='How the checkpoint was trained (to_lerobot.py --action-mode; default absolute).',
+        help='How the checkpoint was trained (chunk = train_smolvla.py --chunk-relative).',
     )
     parser.add_argument(
         '--rename-map',

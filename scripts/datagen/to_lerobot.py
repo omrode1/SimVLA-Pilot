@@ -66,26 +66,6 @@ def find_raw_episodes(raw_dir: str) -> list[tuple[str, str]]:
     return pairs
 
 
-ACTION_MODES = ('absolute', 'delta')
-NUM_ARM_JOINTS = 7
-
-
-def to_action_mode(state: np.ndarray, action: np.ndarray, mode: str) -> np.ndarray:
-    """
-    Return the action array for the given mode.
-
-    absolute: commanded joint targets as recorded. delta: arm joints become commanded minus
-    measured joints of the same frame (the gripper command stays absolute), so the policy has
-    to predict motion instead of copying the state (#12).
-    """
-    if mode not in ACTION_MODES:
-        raise ValueError(f'Unknown action mode {mode!r}; expected one of {ACTION_MODES}')
-    out = np.array(action, dtype=np.float32, copy=True)
-    if mode == 'delta':
-        out[:, :NUM_ARM_JOINTS] -= np.asarray(state, dtype=np.float32)[:, :NUM_ARM_JOINTS]
-    return out
-
-
 def convert_to_lerobot(
     raw_dir: str,
     root: str = DEFAULT_ROOT,
@@ -93,7 +73,6 @@ def convert_to_lerobot(
     fps: int = DEFAULT_FPS,
     robot_type: str = DEFAULT_ROBOT_TYPE,
     overwrite: bool = False,
-    action_mode: str = 'absolute',
 ) -> int:
     """Convert all raw episodes under raw_dir into a LeRobotDataset at root."""
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
@@ -127,7 +106,7 @@ def convert_to_lerobot(
             front = data['front']
             wrist = data['wrist']
             state = data['state']
-            action = to_action_mode(data['state'], data['action'], action_mode)
+            action = data['action']
 
         n_frames = int(front.shape[0])
         for i in range(n_frames):
@@ -181,12 +160,6 @@ def main(argv: list[str] | None = None) -> int:
         action='store_true',
         help='Remove existing output directory before creating the dataset.',
     )
-    parser.add_argument(
-        '--action-mode',
-        choices=ACTION_MODES,
-        default='absolute',
-        help='absolute joint targets, or delta = target minus measured joints (default absolute).',
-    )
     args = parser.parse_args(argv)
     convert_to_lerobot(
         raw_dir=args.raw,
@@ -194,7 +167,6 @@ def main(argv: list[str] | None = None) -> int:
         repo_id=args.repo_id,
         fps=args.fps,
         overwrite=args.overwrite,
-        action_mode=args.action_mode,
     )
     return 0
 

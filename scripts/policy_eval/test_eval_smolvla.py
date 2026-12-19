@@ -52,15 +52,34 @@ def test_action_to_joint_targets() -> None:
     assert fingers_hi == [0.0, 0.0]
     delta = np.array([0.1] * 7 + [1.0], np.float32)
     state = np.array([1, 2, 3, 4, 5, 6, 7, 0.08], np.float32)
-    arm_d, fingers_d = ev.action_to_joint_targets(delta, state, 'delta')
+    arm_d, fingers_d = ev.action_to_joint_targets(delta, state, 'chunk')
     assert np.allclose(arm_d, [1.1, 2.1, 3.1, 4.1, 5.1, 6.1, 7.1], atol=1e-6)
     assert fingers_d == [0.0, 0.0]
     try:
-        ev.action_to_joint_targets(delta, None, 'delta')
+        ev.action_to_joint_targets(delta, None, 'chunk')
     except ValueError:
         pass
     else:
-        raise AssertionError('delta without state must raise')
+        raise AssertionError('chunk mode without a chunk-start state must raise')
+
+
+def test_chunk_relative_round_trip_and_stats() -> None:
+    """Chunk-relative targets add back to the absolute ones; stats skip padding past the end."""
+    import train_smolvla as ts
+
+    actions = np.array([[t, 2 * t, 0, 0, 0, 0, 0, t % 2] for t in range(4)], np.float32)
+    states = actions - 0.5
+    rel = ev.chunk_relative(actions[1:3], states[1])
+    assert np.allclose(rel[:, 0], [0.5, 1.5]) and np.allclose(rel[:, 7], [1.0, 0.0])
+    for k in range(2):
+        arm, _ = ev.action_to_joint_targets(rel[k], states[1], 'chunk')
+        assert np.allclose(arm, actions[1 + k, :7])
+    # Two episodes of 2 frames, chunk 3: rows (t, t..end) only, never across episodes.
+    stats = ts.chunk_relative_stats(actions, states, np.array([0, 0, 1, 1]), chunk=3)
+    assert int(stats['count'][0]) == 6
+    expected_j0 = [0.5, 1.5, 0.5, 0.5, 1.5, 0.5]
+    assert np.isclose(stats['mean'][0], np.mean(expected_j0))
+    assert np.isclose(stats['max'][0], 1.5)
 
 
 def test_build_policy_observation() -> None:
@@ -121,6 +140,7 @@ def main() -> int:
         test_parse_seeds,
         test_build_task_list,
         test_action_to_joint_targets,
+        test_chunk_relative_round_trip_and_stats,
         test_build_policy_observation,
         test_sim_cameras_and_evaluate_placement,
         test_summarize_results,
