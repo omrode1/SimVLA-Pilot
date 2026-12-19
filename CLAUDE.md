@@ -160,6 +160,12 @@ venv-lerobot/bin/python scripts/policy_eval/eval_smolvla.py --checkpoint <run di
   --seeds 0-9 --tasks all --device cuda --video-dir <out>/videos --out <out>/results.json   # ~40 s/episode
 venv-lerobot/bin/python scripts/policy_eval/diagnose.py replay --raw <raw dir> --episodes 6  # evaluator sanity
 venv-lerobot/bin/python scripts/policy_eval/test_eval_smolvla.py
+# chunk-relative actions (each chunk action minus the state at chunk start; arm joints only):
+venv-lerobot/bin/python scripts/policy_eval/train_smolvla.py --chunk-relative <lerobot-train args as above>
+#   (wrapper; also unfreezes vision + connector, batch 4 fits 6 GB). Prints the first batch's mean
+#   |relative action at k=0| and aborts if it is > 0.2 rad (i.e. the transform did not apply).
+venv-lerobot/bin/python scripts/policy_eval/eval_smolvla.py --action-mode chunk --checkpoint ...
+venv-lerobot/bin/python scripts/policy_eval/diagnose.py replay --raw <raw dir> --action-mode chunk --chunk 50
 ```
 Code style: ament flake8 (single quotes, google import order, max line 99) and pep257 — the tests fail otherwise.
 
@@ -255,6 +261,15 @@ As of 2026-12-20 (#19 PR: coupled fingers; #17 PR: unstack / table target; #12 P
   closes the gripper in the air. Evaluator checked: expert action replay succeeds 8/8; open-loop error on
   training frames is small (0.05-0.08 rad), so it fits the data but compounds error closed-loop.
   Checkpoints/evals outside git: `~/Om/simvla-data/train_run2`, `~/Om/simvla-data/eval/ckpt*`.
+  Follow-ups, all 20k steps, eval layouts 0-9 x 5 tasks (50 episodes):
+  run3 per-frame deltas (action - live state): 0/13, abandoned; the encoding is invalid (even expert
+  delta replay fails 0/4, drift 0.2-0.44 rad). run4 vision + connector unfrozen (196.5M trainable,
+  batch 4): 1/50, reached 20, median minEE 9.3 cm. run5 chunk-relative + unfrozen vision: 1/50, reached
+  15, lifted 1, median minEE 11.4 cm (expert chunk-relative replay 9/10). None beats run2: the action
+  encoding and the frozen encoder are not the bottleneck. Lesson: `LeRobotDataset` defines
+  `__getitems__`, so the DataLoader never calls an overridden `__getitem__`; transform the collated batch
+  (`train_smolvla.py` wraps `_preprocess_dataset_batch`) and check the first batch (run4 silently
+  trained on absolute actions). Runs: `~/Om/simvla-data/train_run{3,4,5}`, `eval/run*`.
 - #9: tipped cylinder caught at every yaw (0/30/45/60/90 deg: 20/20, was 5/20), 0 false successes;
   restack 20/20 (planned height 0.052 m vs true 0.050 m); recovery tip 0 false "done" (tipped
   cylinders end `failed`); recovery drop 40/40, nudge 40/40, move 39/40 (seeds 0-9), 0 false "done".
@@ -288,10 +303,11 @@ As of 2026-12-20 (#19 PR: coupled fingers; #17 PR: unstack / table target; #12 P
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
-9. SmolVLA skill (#12) does not grasp (2%). Candidates, cheapest first: action labels further ahead
-   (absolute targets one frame ahead of a rate-limited expert = copycat of the state), unfreeze the
-   vision encoder, perturbed starts / DAgger-style relabelling with the scripted expert, more data near
-   the grasp, longer training. Re-evaluate with `eval_smolvla.py` (reached/lifted columns).
+9. SmolVLA skill (#12) does not grasp (2%). Tried without gain: unfrozen vision encoder, chunk-relative
+   actions (per-frame deltas are invalid). Remaining candidates: DAgger-style relabelling with the
+   scripted expert / perturbed starts (closed-loop error compounding is the suspected cause), more data
+   near the grasp, longer training, coupled-finger demos (#19; regenerate the dataset, couple
+   `PolicyEvalSim` too). Re-evaluate with `eval_smolvla.py` (reached/lifted columns).
 
 Roadmap after that: LeRobot data engine (randomised scenes, scripted
 expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
