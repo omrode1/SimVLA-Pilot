@@ -4,6 +4,10 @@ Runs `lerobot-train` on a Colab GPU using the LeRobot 0.7.1 dataset produced by
 `scripts/datagen/to_lerobot.py`, with local-only logging (`--trackio.enable=false`,
 `--policy.push_to_hub=false`).
 
+> Status (2026-12-19): the free T4 trained ~3x slower than the local RTX 3050 and its runtime
+> was reclaimed ~20 min into an unattended run. Local training (see CLAUDE.md) is the default;
+> on Colab, upload files over ~50 MB in ~20 MB parts (single uploads timed out).
+
 ## 1. Package the local LeRobot dataset
 
 ```bash

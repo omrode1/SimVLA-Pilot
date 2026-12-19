@@ -75,6 +75,9 @@ scripts/e2e/inject_drop.py  ROS end-to-end failure injection (needs launch arg s
 scripts/datagen/          demo generator for imitation learning (#11): generate_demos.py records scripted-
                           expert episodes (front + wrist camera 224 px, state/action 8-D, 10 Hz);
                           to_lerobot.py (run with venv-lerobot) writes a LeRobot v0.7 dataset
+scripts/policy_eval/      SmolVLA (#12): eval_smolvla.py closed-loop eval of a checkpoint in the harness
+                          physics with ground truth (ROS-free, venv-lerobot); diagnose.py replays expert
+                          actions / scores open-loop on training frames; colab_train.* (Colab, unreliable)
 scripts/check_joints.py   lists Panda joint indices
 ```
 
@@ -144,6 +147,18 @@ venv-lerobot/bin/python scripts/datagen/to_lerobot.py --raw data/raw --root <dat
 `venv-lerobot` is a separate venv with `lerobot[smolvla,dataset,training]==0.7.1` (torch CUDA); `data/`
 is gitignored. Never let LeRobot log or push to the Hub: pass `--trackio.enable=false` and
 `--policy.push_to_hub=false` to `lerobot-train`.
+SmolVLA fine-tune and eval (#12; local RTX 3050: 1.4 step/s at batch 8, 3.2 GB VRAM; `ollama stop
+qwen2.5vl:3b` first). The free Colab T4 was 3x slower and its runtime was reclaimed unattended.
+```bash
+venv-lerobot/bin/lerobot-train --policy.path=lerobot/smolvla_base --dataset.repo_id=local/simvla_pick_place \
+  --dataset.root=<dataset dir> --batch_size=8 --steps=20000 --save_freq=2500 --num_workers=4 --seed=1000 \
+  --output_dir=<run dir> --policy.push_to_hub=false --trackio.enable=false \
+  --rename_map='{"observation.images.front": "observation.images.camera1", "observation.images.wrist": "observation.images.camera2"}'
+venv-lerobot/bin/python scripts/policy_eval/eval_smolvla.py --checkpoint <run dir>/checkpoints/020000/pretrained_model \
+  --seeds 0-9 --tasks all --device cuda --video-dir <out>/videos --out <out>/results.json   # ~40 s/episode
+venv-lerobot/bin/python scripts/policy_eval/diagnose.py replay --raw <raw dir> --episodes 6  # evaluator sanity
+venv-lerobot/bin/python scripts/policy_eval/test_eval_smolvla.py
+```
 Code style: ament flake8 (single quotes, google import order, max line 99) and pep257 — the tests fail otherwise.
 
 ## Key design decisions (and why) — do not undo without evidence
@@ -204,10 +219,17 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-19 (#11 PR: demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+As of 2026-12-19 (#12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
 - #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
   ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
+- #12 SmolVLA (smolvla_base, frozen vision, expert-only, 20k steps x batch 8 = 3.2 epochs, 4 h local):
+  loss 2.37 -> 0.07. Closed loop, eval layouts, all 5 tasks: step 5k 1/20, 10k 0/20, **20k 1/50 (2%)**
+  (reached object xy < 3 cm 23/50, lifted 1/50, median closest EE-object 7.7 cm). Behaviour: goes to the
+  right object, then the right target, releases and goes home, but stops ~8 cm above the object and
+  closes the gripper in the air. Evaluator checked: expert action replay succeeds 8/8; open-loop error on
+  training frames is small (0.05-0.08 rad), so it fits the data but compounds error closed-loop.
+  Checkpoints/evals outside git: `~/Om/simvla-data/train_run2`, `~/Om/simvla-data/eval/ckpt*`.
 - #9: tipped cylinder caught at every yaw (0/30/45/60/90 deg: 20/20, was 5/20), 0 false successes;
   restack 20/20 (planned height 0.052 m vs true 0.050 m); recovery tip 0 false "done" (tipped
   cylinders end `failed`); recovery drop 40/40, nudge 40/40, move 39/40 (seeds 0-9), 0 false "done".
@@ -241,6 +263,11 @@ As of 2026-12-19 (#11 PR: demo dataset; #9 oriented footprint and real heights; 
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
+
+9. SmolVLA skill (#12) does not grasp (2%). Candidates, cheapest first: action labels further ahead
+   (absolute targets one frame ahead of a rate-limited expert = copycat of the state), unfreeze the
+   vision encoder, perturbed starts / DAgger-style relabelling with the scripted expert, more data near
+   the grasp, longer training. Re-evaluate with `eval_smolvla.py` (reached/lifted columns).
 
 Roadmap after that: LeRobot data engine (randomised scenes, scripted
 expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
