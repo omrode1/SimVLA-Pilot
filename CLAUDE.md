@@ -87,7 +87,7 @@ scripts/check_joints.py   lists Panda joint indices
 |---|---|---|
 | `/user_command` | String | free text request |
 | `/planner/response` | String JSON | `{"status": planning\|accepted\|executing\|replanning\|done\|rejected\|failed\|error\|busy, "message", "command", "steps"?, "source"?, "history"?}` |
-| `/task_plan` | String JSON | one step `{"action": "pick_and_place", "object": <label>, "target": <label>}` |
+| `/task_plan` | String JSON | one step `{"action": "pick_and_place", "object": <label>, "target": <label> \| "table"}` |
 | `/task_status` | String JSON | `{"state", "task", "result"?: success\|failure, "reason"?, "reason_code"?, "placement_error_m"?}` (codes: `plan_executor.REASON_CODES`) |
 | `/perception/detections` | String JSON | `{label: {"pixel": [u, v], "position": [x, y, top_z] \| null, "top_z", "extent": [dx, dy], "n_points"}}` |
 | `/camera/image_raw`, `/camera/depth/image_raw`, `/camera/camera_info` | Image (rgb8 / 32FC1 metres, optical-axis depth), CameraInfo | 640x480, vertical FOV 60° |
@@ -136,6 +136,8 @@ python scripts/sim_harness.py --scenario recovery --inject all --layout random -
 python scripts/sim_harness.py --scenario recovery --inject all --seeds 0-4 --replanner vlm --max-retries 0
 python scripts/sim_harness.py --scenario single --inject tip --layout random --seeds 0-19  # fallen check per yaw
 python scripts/sim_harness.py --scenario restack --layout random --seeds 0-19  # pick from a stack (#9)
+python scripts/sim_harness.py --scenario unstack --layout random --seeds 0-19  # 3-high -> table (#17), ~20 min
+python3 scripts/eval_planner.py --model qwen2.5vl:3b-cpu   # CPU-only alias when the GPU is busy training
 ```
 `--max-retries 0` sends every failure to the replanner; without it nearly everything recovers by a
 plain retry and the VLM path is never exercised (that is how the VLM false-"done" bugs were found).
@@ -198,6 +200,13 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   face furthest from objects already standing there (with finger clearance). Releasing everything at
   the platform centre shoved an earlier object off the platform, unnoticed (each step only verifies its
   own object). Empty or small targets still give the centre.
+- **Unstack and the `table` target (#17)**: `table` is a pseudo-target (never pickable): a free floor
+  spot in the reachable workspace (`choose_table_xy`, also avoids unlabelled depth points like the cup),
+  verified at floor height within 2.5 cm. `order_for_clearance` simulates the plan on `on(A, B)` inferred
+  from the 3D detections: never pick a covered object or place onto a covered one; reorder top-down when
+  a later step moves the blocker *elsewhere*, insert "blocker -> table" for a covered pick to the table,
+  otherwise reject. Unstack requests ("unstack", "off" without a new target) are planned in code
+  (`unstack_steps`) from the detected stack: qwen2.5vl:3b rebuilt the tower in another order every time.
 - **Oriented footprint and real heights (#9)**: perception adds `oriented_extent` [long, short] and
   `yaw` (minAreaRect after an IQR fence on the top-surface points); the fallen check compares oriented
   footprints when both are present (the axis-aligned extent missed cylinders tipped at 30-60 deg yaw:
@@ -219,10 +228,15 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-19 (#12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+As of 2026-12-19 (#17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
 - #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
   ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
+- #17 unstack (captain re-run): 16/16 unstacked when the 3-high stack built (100%, 0 false successes,
+  nothing disturbed); building it failed 4/20 (cylinder onto the 2nd cube off by 9-13 cm). No regression:
+  single 30/30, stack 10/10, recovery drop/nudge/move 20/20 each, tip 0 false "done". VLM eval on the CPU
+  alias 24/26 (table cases 5/5; "both cubes" now comes back in swapped order, same outcome; the tower
+  replan omission is pre-existing and the completeness guard covers it). Demo E2E not run yet (GPU busy).
 - #12 SmolVLA (smolvla_base, frozen vision, expert-only, 20k steps x batch 8 = 3.2 epochs, 4 h local):
   loss 2.37 -> 0.07. Closed loop, eval layouts, all 5 tasks: step 5k 1/20, 10k 0/20, **20k 1/50 (2%)**
   (reached object xy < 3 cm 23/50, lifted 1/50, median closest EE-object 7.7 cm). Behaviour: goes to the
@@ -263,11 +277,12 @@ As of 2026-12-19 (#12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriente
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
-
 9. SmolVLA skill (#12) does not grasp (2%). Candidates, cheapest first: action labels further ahead
    (absolute targets one frame ahead of a rate-limited expert = copycat of the state), unfreeze the
    vision encoder, perturbed starts / DAgger-style relabelling with the scripted expert, more data near
    the grasp, longer training. Re-evaluate with `eval_smolvla.py` (reached/lifted columns).
+10. Third-level stacking is unreliable: placing onto a cube that sits on another cube missed by 9-13 cm
+   in 4/20 unstack setups (the 2-high stack scenario is 20/20).
 
 Roadmap after that: LeRobot data engine (randomised scenes, scripted
 expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
