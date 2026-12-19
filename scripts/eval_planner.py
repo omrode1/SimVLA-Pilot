@@ -14,7 +14,7 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'vla_ws', 'src', 'vla_brain'))
 
 from vla_brain.plan_executor import Attempt  # noqa: E402
-from vla_brain.vlm_planner import OllamaPlanner  # noqa: E402
+from vla_brain.vlm_planner import OllamaPlanner, order_for_clearance  # noqa: E402
 
 # The default simulation scene, as perception reports it (label -> pixel centroid).
 SCENE = {
@@ -27,6 +27,16 @@ SCENE_3D = {
     'yellow_cylinder': {'pixel': [320, 260], 'position': [0.50, -0.20, 0.06], 'top_z': 0.06},
     'cup': {'pixel': [380, 280], 'position': [0.42, -0.18, 0.08], 'top_z': 0.08},
     'blue_platform': {'pixel': [140, 300], 'position': [0.40, 0.25, 0.04], 'top_z': 0.04},
+}
+STACKED_SCENE_3D = {
+    'red_cube': {'pixel': [140, 300], 'position': [0.50, 0.30, 0.09], 'top_z': 0.09,
+                 'extent': [0.05, 0.05]},
+    'cyan_cube': {'pixel': [140, 270], 'position': [0.50, 0.30, 0.14], 'top_z': 0.14,
+                  'extent': [0.05, 0.05]},
+    'orange_cube': {'pixel': [140, 240], 'position': [0.50, 0.30, 0.19], 'top_z': 0.19,
+                    'extent': [0.05, 0.05]},
+    'blue_platform': {'pixel': [140, 330], 'position': [0.50, 0.30, 0.04], 'top_z': 0.04,
+                      'extent': [0.30, 0.30]},
 }
 INFEASIBLE = None
 
@@ -68,6 +78,39 @@ CASES = [
     ('push the green cube to the left', INFEASIBLE),
     # ambiguous
     ('put the cube on the platform', INFEASIBLE),
+]
+
+TABLE_CASES = [
+    (
+        'unstack the tower on the platform',
+        STACKED_SCENE_3D,
+        'exact',
+        [('orange_cube', 'table'), ('cyan_cube', 'table'), ('red_cube', 'table')],
+    ),
+    (
+        'take the orange cube off the platform',
+        STACKED_SCENE_3D,
+        'exact',
+        [('orange_cube', 'table')],
+    ),
+    (
+        'put the red cube on the table',
+        SCENE_3D,
+        'exact',
+        [('red_cube', 'table')],
+    ),
+    (
+        'put the cyan cube on the table',
+        STACKED_SCENE_3D,
+        'rejected_or_reordered',
+        None,
+    ),
+    (
+        'stand up the yellow cylinder',
+        SCENE_3D,
+        'exact',
+        INFEASIBLE,
+    ),
 ]
 
 REPLAN_CASES = [
@@ -203,12 +246,38 @@ def main():
             print(f"{'PASS' if ok else 'FAIL'} [replan] {name}: {command!r} ({dt:.1f}s)\n"
                   f'     expected {expected}\n     got      {got}  reply={plan.reply!r}')
 
-    total_passed = passed_plan + passed_replan
-    total_cases = len(CASES) + len(REPLAN_CASES)
+    passed_table, table_latencies = 0, []
+    for command, scene, mode, expected in TABLE_CASES:
+        start = time.time()
+        plan = planner.plan(command, scene, image)
+        dt = time.time() - start
+        table_latencies.append(dt)
+        got = steps_of(plan) if plan.feasible else INFEASIBLE
+        if mode == 'rejected_or_reordered':
+            if not plan.feasible:
+                ok = True
+            else:
+                _, err = order_for_clearance(plan.steps, scene)
+                objs = [s['object'] for s in plan.steps]
+                ok = (err is None and 'orange_cube' in objs and 'cyan_cube' in objs
+                      and objs.index('orange_cube') < objs.index('cyan_cube'))
+            exp_label = 'rejected or orange_cube before cyan_cube'
+        else:
+            ok = got == expected
+            exp_label = repr(expected)
+        passed_table += ok
+        if args.verbose or not ok:
+            print(f"{'PASS' if ok else 'FAIL'} [table] {command!r} ({dt:.1f}s)\n"
+                  f'     expected {exp_label}\n     got      {got}  reply={plan.reply!r}')
+
+    total_passed = passed_plan + passed_replan + passed_table
+    total_cases = len(CASES) + len(REPLAN_CASES) + len(TABLE_CASES)
     print(f'\n{args.model} plan:   {passed_plan}/{len(CASES)} passed, '
           f'{_latency_summary(plan_latencies)}')
     print(f'{args.model} replan: {passed_replan}/{len(REPLAN_CASES)} passed, '
           f'{_latency_summary(replan_latencies)}')
+    print(f'{args.model} table:  {passed_table}/{len(TABLE_CASES)} passed, '
+          f'{_latency_summary(table_latencies)}')
     print(f'{args.model} total:  {total_passed}/{total_cases} passed')
     return 0 if total_passed == total_cases else 1
 
