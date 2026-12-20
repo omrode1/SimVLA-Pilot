@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-ROS-free closed-loop SmolVLA policy evaluator in PyBullet.
+ROS-free closed-loop evaluator for LeRobot policies (SmolVLA, ACT, ...) in PyBullet.
+
+Policies without language input (ACT, #22) get the task as a one-hot code appended to the
+state (scripts/datagen/task_code.py) when the checkpoint's state has the extra dimensions.
 
 Runs directly against PyBullet (no rclpy) so it works both locally and on Google
 Colab with ``pip install lerobot[smolvla] pybullet``.
@@ -26,6 +29,11 @@ for _pkg in ('vla_simulation', 'vla_perception'):
     _pkg_dir = str(REPO_ROOT / 'vla_ws' / 'src' / _pkg)
     if _pkg_dir not in sys.path:
         sys.path.insert(0, _pkg_dir)
+_DATAGEN_DIR = str(REPO_ROOT / 'scripts' / 'datagen')
+if _DATAGEN_DIR not in sys.path:
+    sys.path.insert(0, _DATAGEN_DIR)
+
+from task_code import TASK_CODE_DIM, task_code  # noqa: E402, I100
 
 # Copied from vla_simulation/simulation_node.py so this file imports no rclpy.
 PHYSICS_HZ = 240
@@ -187,9 +195,12 @@ def build_policy_observation(
     wrist_rgb: np.ndarray,
     state: np.ndarray,
     task: str,
+    task_vec: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """
-    Build an unbatched LeRobot observation dict matching SmolVLA processors.
+    Build an unbatched LeRobot observation dict matching the policy processors.
+
+    task_vec (task_code.task_code) is appended to the 8-D state for task-coded checkpoints.
 
     RGB uint8 (H, W, 3) images are converted to float32 (3, H, W) in [0.0, 1.0].
     The SmolVLA preprocessor handles renaming, batching, newline+tokenization,
@@ -207,6 +218,8 @@ def build_policy_observation(
     state_arr = np.asarray(state, dtype=np.float32)
     if state_arr.shape != (STATE_DIM,):
         raise ValueError(f'state shape must be ({STATE_DIM},), got {state_arr.shape}')
+    if task_vec is not None:
+        state_arr = np.concatenate([state_arr, np.asarray(task_vec, dtype=np.float32)])
 
     return {
         'observation.images.front': _to_chw_float(front_rgb, 'front'),
@@ -550,6 +563,57 @@ def load_smolvla(
     return policy, preprocessor, postprocessor
 
 
+def checkpoint_policy_type(checkpoint: str) -> str:
+    """Return the LeRobot policy type ('smolvla', 'act', ...) stored in config.json."""
+    with open(os.path.join(checkpoint, 'config.json'), 'r', encoding='utf-8') as f:
+        return str(json.load(f)['type'])
+
+
+def load_policy(
+    checkpoint: str,
+    device: str,
+    rename_map: dict[str, str] | None = None,
+):
+    """Load any LeRobot policy and its pre/post processors from a pretrained_model dir."""
+    policy_type = checkpoint_policy_type(checkpoint)
+    if policy_type == 'smolvla':
+        return load_smolvla(checkpoint, device=device, rename_map=rename_map)
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
+    import torch
+
+    if device == 'cuda' and not torch.cuda.is_available():
+        raise RuntimeError('CUDA requested but torch.cuda.is_available() is False')
+    policy = get_policy_class(policy_type).from_pretrained(checkpoint)
+    policy.to(device)
+    policy.eval()
+    overrides: dict[str, Any] = {'device_processor': {'device': device}}
+    if rename_map is not None:
+        overrides['rename_observations_processor'] = {'rename_map': rename_map}
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy.config,
+        pretrained_path=checkpoint,
+        preprocessor_overrides=overrides,
+    )
+    return policy, preprocessor, postprocessor
+
+
+def policy_uses_task_code(policy) -> bool:
+    """
+    Return True if the policy's state input is the 8-D state plus the task code.
+
+    SmolVLA reads the task from the instruction and pads the state itself; its config keeps
+    the base model's state shape (6), so it is never task-coded.
+    """
+    if getattr(policy.config, 'type', None) == 'smolvla':
+        return False
+    dim = int(policy.config.input_features['observation.state'].shape[0])
+    if dim == STATE_DIM + TASK_CODE_DIM:
+        return True
+    if dim != STATE_DIM:
+        raise ValueError(f'Unexpected observation.state size {dim} in the checkpoint')
+    return False
+
+
 def run_episode(
     policy,
     preprocessor,
@@ -571,6 +635,8 @@ def run_episode(
         else random_layout(seed)
     )
     sim = PolicyEvalSim(layout)
+    task_vec = (
+        task_code(task['object'], task['target']) if policy_uses_task_code(policy) else None)
     policy.reset()
     preprocessor.reset()
     postprocessor.reset()
@@ -599,9 +665,12 @@ def run_episode(
             state = sim.measure_state()
             states_log.append(state)
 
-            if chunk_start_state is None or policy_queue_empty(policy):
+            # The action queue is SmolVLA-specific; only chunk mode needs it.
+            if action_mode == 'chunk' and (
+                    chunk_start_state is None or policy_queue_empty(policy)):
                 chunk_start_state = state
-            obs = build_policy_observation(front_rgb, wrist_rgb, state, task['instruction'])
+            obs = build_policy_observation(
+                front_rgb, wrist_rgb, state, task['instruction'], task_vec)
             obs = preprocessor(obs)
             with torch.inference_mode():
                 raw_action = policy.select_action(obs)
@@ -733,9 +802,9 @@ def format_summary_table(summary: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse CLI arguments and run closed-loop SmolVLA evaluation."""
+    """Parse CLI arguments and run closed-loop policy evaluation."""
     parser = argparse.ArgumentParser(
-        description='Closed-loop ROS-free SmolVLA evaluator in PyBullet.')
+        description='Closed-loop ROS-free LeRobot policy evaluator in PyBullet.')
     parser.add_argument(
         '--checkpoint',
         required=True,
@@ -803,12 +872,13 @@ def main(argv: list[str] | None = None) -> int:
     tasks = build_task_list(args.tasks)
     rename_map = json.loads(args.rename_map) if args.rename_map else None
 
-    policy, preprocessor, postprocessor = load_smolvla(
+    policy, preprocessor, postprocessor = load_policy(
         args.checkpoint, device=args.device, rename_map=rename_map)
     if args.n_action_steps is not None:
         policy.config.n_action_steps = args.n_action_steps
         policy.reset()
-    print(f'n_action_steps={policy.config.n_action_steps} chunk_size={policy.config.chunk_size}')
+    print(f'policy={policy.config.type} n_action_steps={policy.config.n_action_steps} '
+          f'chunk_size={policy.config.chunk_size} task_code={policy_uses_task_code(policy)}')
 
     video_dir = Path(args.video_dir) if args.video_dir else None
     episodes: list[dict[str, Any]] = []

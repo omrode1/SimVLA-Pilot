@@ -13,6 +13,7 @@ if DATAGEN_DIR not in sys.path:
     sys.path.insert(0, DATAGEN_DIR)
 
 import generate_demos as gd  # noqa: E402, I100
+import task_code as tc  # noqa: E402, I100
 import to_lerobot as tl  # noqa: E402, I100
 
 HAS_LEROBOT = importlib.util.find_spec('lerobot') is not None
@@ -105,8 +106,27 @@ def test_find_raw_episodes_requires_json(tmp_path):
     assert pairs[0][1].endswith('ep_00000.json')
 
 
+def test_task_code_one_hot_and_features():
+    """Task code is a fixed-order one-hot of object then target; features grow by its size."""
+    code = tc.task_code('green_cube', 'red_cube')
+    assert code.dtype == np.float32 and code.shape == (tc.TASK_CODE_DIM,) == (6,)
+    assert code.tolist() == [0, 1, 0, 0, 1, 0]
+    assert tc.task_code('yellow_cylinder', 'blue_platform').tolist() == [0, 0, 1, 1, 0, 0]
+    for obj, tgt in (('cup', 'blue_platform'), ('red_cube', 'cup'), ('red_cube', 'red_cube')):
+        with pytest.raises(ValueError):
+            tc.task_code(obj, tgt)
+    plain = tl.build_features()['observation.state']
+    coded = tl.build_features(with_task_code=True)['observation.state']
+    assert plain['shape'] == (8,)
+    assert coded['shape'] == (8 + tc.TASK_CODE_DIM,)
+    assert coded['names'][:8] == plain['names']
+    assert coded['names'][8:] == tc.TASK_CODE_NAMES
+    assert tl.build_features(with_task_code=True)['action']['shape'] == (8,)
+
+
 @pytest.mark.skipif(not HAS_LEROBOT, reason='lerobot not installed in this environment')
-def test_convert_and_reload_lerobot_dataset(tmp_path):
+@pytest.mark.parametrize('with_task_code', [False, True])
+def test_convert_and_reload_lerobot_dataset(tmp_path, with_task_code):
     """Convert two tiny fake raw episodes and reload them via LeRobotDataset."""
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
@@ -118,6 +138,7 @@ def test_convert_and_reload_lerobot_dataset(tmp_path):
         'put the red cube on the blue platform',
         'stack the green cube on the red cube',
     ]
+    pairs = [('red_cube', 'blue_platform'), ('green_cube', 'red_cube')]
     n_frames = 4
     for idx, task in enumerate(tasks):
         stem = w0 / f'ep_{idx:05d}'
@@ -133,7 +154,8 @@ def test_convert_and_reload_lerobot_dataset(tmp_path):
             action=action,
         )
         (w0 / f'ep_{idx:05d}.json').write_text(
-            json.dumps({'task': task, 'seed': 1000 + idx}),
+            json.dumps({'task': task, 'seed': 1000 + idx,
+                        'object': pairs[idx][0], 'target': pairs[idx][1]}),
             encoding='utf-8',
         )
 
@@ -143,6 +165,7 @@ def test_convert_and_reload_lerobot_dataset(tmp_path):
         root=str(root),
         repo_id='local/test_simvla',
         fps=10,
+        with_task_code=with_task_code,
     )
     assert count == 2
 
@@ -152,6 +175,11 @@ def test_convert_and_reload_lerobot_dataset(tmp_path):
     sample = ds[0]
     assert sample['observation.images.front'].shape == (3, 224, 224)
     assert sample['observation.images.wrist'].shape == (3, 224, 224)
-    assert tuple(sample['observation.state'].shape) == (8,)
+    state_dim = 8 + (tc.TASK_CODE_DIM if with_task_code else 0)
+    assert tuple(sample['observation.state'].shape) == (state_dim,)
     assert tuple(sample['action'].shape) == (8,)
     assert sample['task'] == tasks[0]
+    if with_task_code:
+        last = ds[len(ds) - 1]['observation.state'][8:].numpy()
+        assert np.allclose(sample['observation.state'][8:].numpy(), tc.task_code(*pairs[0]))
+        assert np.allclose(last, tc.task_code(*pairs[1]))
