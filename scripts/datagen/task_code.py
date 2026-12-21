@@ -1,31 +1,31 @@
 """
 Task code appended to observation.state for policies without language input (ACT, #22).
 
-One-hot of the object to pick followed by one-hot of the target. The dataset converter
-(to_lerobot.py --task-code) and the evaluator (eval_smolvla.py) share this definition, so
-keep the order fixed: changing it invalidates every checkpoint trained with it.
+The code is where to pick and where to place: [object x, object y, target x, target y] in
+metres (world frame), taken from the scene layout at episode start. In the ROS stack the same
+numbers come from perception (the planner already has them for the scripted skill).
+
+A one-hot (object, target) code was tried first and ACT ignored it: from the same frame all
+five tasks gave the same trajectory, closing between the objects (#22).
+
+The dataset converter (to_lerobot.py --task-code) and the evaluator (eval_smolvla.py) share
+this definition; changing it invalidates every checkpoint trained with it.
 """
 
 import numpy as np
 
-TASK_OBJECTS = ('red_cube', 'green_cube', 'yellow_cylinder')
-TASK_TARGETS = ('blue_platform', 'red_cube', 'green_cube')
-TASK_CODE_DIM = len(TASK_OBJECTS) + len(TASK_TARGETS)
-TASK_CODE_NAMES = (
-    [f'task_object_{name}' for name in TASK_OBJECTS]
-    + [f'task_target_{name}' for name in TASK_TARGETS]
-)
+TASK_CODE_NAMES = ('task_object_x', 'task_object_y', 'task_target_x', 'task_target_y')
+TASK_CODE_DIM = len(TASK_CODE_NAMES)
 
 
-def task_code(obj: str, tgt: str) -> np.ndarray:
-    """Return the float32 one-hot task code for picking obj and placing it on tgt."""
-    if obj not in TASK_OBJECTS:
-        raise ValueError(f'Unknown task object {obj!r} (expected one of {TASK_OBJECTS})')
-    if tgt not in TASK_TARGETS:
-        raise ValueError(f'Unknown task target {tgt!r} (expected one of {TASK_TARGETS})')
+def task_code(layout: list[dict], obj: str, tgt: str) -> np.ndarray:
+    """Return float32 [obj_x, obj_y, tgt_x, tgt_y] from a scene layout (scene.random_layout)."""
     if obj == tgt:
         raise ValueError(f'Object and target must differ: {obj!r}')
-    code = np.zeros(TASK_CODE_DIM, dtype=np.float32)
-    code[TASK_OBJECTS.index(obj)] = 1.0
-    code[len(TASK_OBJECTS) + TASK_TARGETS.index(tgt)] = 1.0
-    return code
+    by_label = {entry['label']: entry for entry in layout}
+    for label in (obj, tgt):
+        if label not in by_label:
+            raise ValueError(f'{label!r} is not in the layout ({sorted(by_label)})')
+    return np.asarray(
+        list(by_label[obj]['position'][:2]) + list(by_label[tgt]['position'][:2]),
+        dtype=np.float32)

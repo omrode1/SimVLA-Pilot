@@ -106,21 +106,26 @@ def test_find_raw_episodes_requires_json(tmp_path):
     assert pairs[0][1].endswith('ep_00000.json')
 
 
-def test_task_code_one_hot_and_features():
-    """Task code is a fixed-order one-hot of object then target; features grow by its size."""
-    code = tc.task_code('green_cube', 'red_cube')
-    assert code.dtype == np.float32 and code.shape == (tc.TASK_CODE_DIM,) == (6,)
-    assert code.tolist() == [0, 1, 0, 0, 1, 0]
-    assert tc.task_code('yellow_cylinder', 'blue_platform').tolist() == [0, 0, 1, 1, 0, 0]
+def test_task_code_xy_and_features():
+    """Task code is object xy then target xy from the layout; features grow by its size."""
+    layout = [
+        {'label': 'blue_platform', 'position': [0.5, 0.3, 0.02]},
+        {'label': 'red_cube', 'position': [0.45, -0.1, 0.025]},
+        {'label': 'green_cube', 'position': (0.6, -0.2, 0.025)},
+    ]
+    code = tc.task_code(layout, 'red_cube', 'green_cube')
+    assert code.dtype == np.float32 and code.shape == (tc.TASK_CODE_DIM,) == (4,)
+    assert np.allclose(code, [0.45, -0.1, 0.6, -0.2])
+    assert np.allclose(tc.task_code(layout, 'green_cube', 'blue_platform'), [0.6, -0.2, 0.5, 0.3])
     for obj, tgt in (('cup', 'blue_platform'), ('red_cube', 'cup'), ('red_cube', 'red_cube')):
         with pytest.raises(ValueError):
-            tc.task_code(obj, tgt)
+            tc.task_code(layout, obj, tgt)
     plain = tl.build_features()['observation.state']
     coded = tl.build_features(with_task_code=True)['observation.state']
     assert plain['shape'] == (8,)
     assert coded['shape'] == (8 + tc.TASK_CODE_DIM,)
     assert coded['names'][:8] == plain['names']
-    assert coded['names'][8:] == tc.TASK_CODE_NAMES
+    assert coded['names'][8:] == list(tc.TASK_CODE_NAMES)
     assert tl.build_features(with_task_code=True)['action']['shape'] == (8,)
 
 
@@ -180,6 +185,9 @@ def test_convert_and_reload_lerobot_dataset(tmp_path, with_task_code):
     assert tuple(sample['action'].shape) == (8,)
     assert sample['task'] == tasks[0]
     if with_task_code:
+        from vla_simulation.scene import random_layout
+
         last = ds[len(ds) - 1]['observation.state'][8:].numpy()
-        assert np.allclose(sample['observation.state'][8:].numpy(), tc.task_code(*pairs[0]))
-        assert np.allclose(last, tc.task_code(*pairs[1]))
+        expected = [tc.task_code(random_layout(1000 + i), *pairs[i]) for i in range(2)]
+        assert np.allclose(sample['observation.state'][8:].numpy(), expected[0])
+        assert np.allclose(last, expected[1])

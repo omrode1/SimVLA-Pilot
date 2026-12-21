@@ -2,8 +2,8 @@
 """
 ROS-free closed-loop evaluator for LeRobot policies (SmolVLA, ACT, ...) in PyBullet.
 
-Policies without language input (ACT, #22) get the task as a one-hot code appended to the
-state (scripts/datagen/task_code.py) when the checkpoint's state has the extra dimensions.
+Policies without language input (ACT, #22) get the task as object and target xy appended to
+the state (scripts/datagen/task_code.py) when the checkpoint's state has the extra dimensions.
 
 Runs directly against PyBullet (no rclpy) so it works both locally and on Google
 Colab with ``pip install lerobot[smolvla] pybullet``.
@@ -200,7 +200,8 @@ def build_policy_observation(
     """
     Build an unbatched LeRobot observation dict matching the policy processors.
 
-    task_vec (task_code.task_code) is appended to the 8-D state for task-coded checkpoints.
+    task_vec (task_code.task_code: object and target xy) is appended to the 8-D state for
+    task-coded checkpoints.
 
     RGB uint8 (H, W, 3) images are converted to float32 (3, H, W) in [0.0, 1.0].
     The SmolVLA preprocessor handles renaming, batching, newline+tokenization,
@@ -636,7 +637,8 @@ def run_episode(
     )
     sim = PolicyEvalSim(layout)
     task_vec = (
-        task_code(task['object'], task['target']) if policy_uses_task_code(policy) else None)
+        task_code(layout, task['object'], task['target'])
+        if policy_uses_task_code(policy) else None)
     policy.reset()
     preprocessor.reset()
     postprocessor.reset()

@@ -6,9 +6,13 @@ import glob
 import json
 import os
 import shutil
+import sys
 
 import numpy as np
 from task_code import TASK_CODE_NAMES, task_code
+
+_SIM_PKG = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '..', '..', 'vla_ws', 'src', 'vla_simulation')
 
 DEFAULT_REPO_ID = 'local/simvla_pick_place'
 DEFAULT_ROOT = 'data/lerobot/simvla_pick_place'
@@ -80,9 +84,13 @@ def convert_to_lerobot(
     """
     Convert all raw episodes under raw_dir into a LeRobotDataset at root.
 
-    with_task_code appends the episode's one-hot (object, target) code (task_code.py) to
-    every observation.state, for policies without language input such as ACT.
+    with_task_code appends the episode's task code (task_code.py: object and target xy from
+    the seed's layout) to every observation.state, for policies without language input (ACT).
     """
+    if with_task_code:
+        if _SIM_PKG not in sys.path:
+            sys.path.insert(0, _SIM_PKG)
+        from vla_simulation.scene import random_layout
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     pairs = find_raw_episodes(raw_dir)
@@ -116,7 +124,7 @@ def convert_to_lerobot(
             state = data['state']
             action = data['action']
         if with_task_code:
-            code = task_code(meta['object'], meta['target'])
+            code = task_code(random_layout(int(meta['seed'])), meta['object'], meta['target'])
             state = np.concatenate([state, np.tile(code, (state.shape[0], 1))], axis=1)
 
         n_frames = int(front.shape[0])
@@ -169,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         '--task-code',
         action='store_true',
-        help='Append the one-hot (object, target) task code to observation.state (ACT).',
+        help='Append the task code (object and target xy) to observation.state (ACT).',
     )
     parser.add_argument(
         '--overwrite',

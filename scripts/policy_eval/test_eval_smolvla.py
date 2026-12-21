@@ -102,7 +102,7 @@ def test_build_policy_observation() -> None:
     assert abs(float(obs['observation.images.wrist'].min()) - 0.0) < 1e-6
     assert tuple(obs['observation.state'].shape) == (8,)
     assert obs['task'] == 'put the red cube on the blue platform'
-    code = ev.task_code('red_cube', 'green_cube')
+    code = np.array([0.5, -0.1, 0.4, -0.2], dtype=np.float32)
     coded = ev.build_policy_observation(front, wrist, state, 'x', code)
     assert tuple(coded['observation.state'].shape) == (8 + ev.TASK_CODE_DIM,)
     assert np.allclose(coded['observation.state'][:8].numpy(), state)
