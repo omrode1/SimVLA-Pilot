@@ -80,6 +80,14 @@ STATES = {
     'HOME': ('home', GRIPPER_OPEN, 1.0, 8.0, 'VERIFYING'),
 }
 
+VALID_SKILLS = ('scripted', 'act')
+ACT_SKILL_STATE = 'ACT_SKILL'
+ACT_MAX_SECONDS = 40.0
+ACT_RESULT_GRACE_SECONDS = 10.0
+ACT_GOAL_TOPIC = '/skill/act/goal'
+ACT_CANCEL_TOPIC = '/skill/act/cancel'
+ACT_RESULT_TOPIC = '/skill/act/result'
+
 
 def parse_detections(raw):
     """
@@ -526,11 +534,55 @@ def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height
     return result, reason, err
 
 
+def select_step_skill(skill, target):
+    """Return 'act' or 'scripted' for a step based on configured skill and target."""
+    if skill == 'act' and target != TABLE_TARGET:
+        return 'act'
+    return 'scripted'
+
+
+def build_act_goal(goal_id, obj_label, tgt_label, object_xy, target_xy,
+                   max_seconds=ACT_MAX_SECONDS):
+    """Build the /skill/act/goal payload dict for one ACT skill step."""
+    return {
+        'id': int(goal_id),
+        'object': str(obj_label),
+        'target': str(tgt_label),
+        'object_xy': [float(object_xy[0]), float(object_xy[1])],
+        'target_xy': [float(target_xy[0]), float(target_xy[1])],
+        'max_seconds': float(max_seconds),
+    }
+
+
+def map_act_result(result):
+    """
+    Map a /skill/act/result outcome string to (next_state, send_cancel).
+
+    Always transitions to HOME so the verifier decides success or failure.
+    """
+    if result in ('released', 'cancelled'):
+        return 'HOME', False
+    return 'HOME', True
+
+
+def act_goal_timed_out(elapsed, max_seconds=ACT_MAX_SECONDS,
+                       grace_seconds=ACT_RESULT_GRACE_SECONDS):
+    """Return True if an active ACT goal exceeded max_seconds + grace_seconds."""
+    return elapsed > float(max_seconds) + float(grace_seconds)
+
+
 class PlannerNode(Node):
 
     def __init__(self):
         super().__init__('planner_node')
         self.get_logger().info('Initializing Planner Node...')
+
+        self.declare_parameter('skill', 'scripted')
+        skill = str(self.get_parameter('skill').value).strip().lower()
+        if skill not in VALID_SKILLS:
+            raise ValueError(
+                f'Invalid skill parameter {skill!r}; expected one of {VALID_SKILLS}')
+        self.skill = skill
 
         self.task_sub = self.create_subscription(
             String, '/task_plan', self.task_callback, 10)
@@ -542,10 +594,17 @@ class PlannerNode(Node):
             Float64MultiArray, '/joint_states', self.joint_state_callback, 10)
         self.joint_pub = self.create_publisher(Float64MultiArray, '/joint_commands', 10)
         self.status_pub = self.create_publisher(String, '/task_status', 10)
+        self.act_goal_pub = self.create_publisher(String, ACT_GOAL_TOPIC, 10)
+        self.act_cancel_pub = self.create_publisher(String, ACT_CANCEL_TOPIC, 10)
+        self.act_result_sub = self.create_subscription(
+            String, ACT_RESULT_TOPIC, self.act_result_callback, 10)
 
         self.state = 'IDLE'
         self.state_start = self.now()
         self.current_task = None
+        self.step_skill = None
+        self.next_act_goal_id = 1
+        self.active_act_goal_id = None
         self.object_pos = None   # grasp target [x, y, z]
         self.target_pos = None   # target top-surface centre [x, y, top_z]
         self.place_xy = None     # where on the target to release (free spot on a large target)
@@ -583,7 +642,7 @@ class PlannerNode(Node):
         self.cam_pos = camera_model.camera_position()
 
         self.timer = self.create_timer(CONTROL_DT, self.control_loop)
-        self.get_logger().info('Planner Node Ready.')
+        self.get_logger().info(f'Planner Node Ready (skill={self.skill}).')
 
     # ------------------------------------------------------------------ state
 
@@ -603,6 +662,8 @@ class PlannerNode(Node):
         status = {'state': self.state}
         if self.current_task:
             status['task'] = self.current_task
+            status['skill'] = self.step_skill or select_step_skill(
+                self.skill, self.current_task.get('target'))
         if result is not None:
             status['result'] = result
         if reason is not None:
@@ -631,6 +692,7 @@ class PlannerNode(Node):
         self.state = 'IDLE'
         self.publish_status(result, reason, placement_error_m, reason_code)
         self.current_task = None
+        self.step_skill = None
 
     # -------------------------------------------------------------- callbacks
 
@@ -651,6 +713,8 @@ class PlannerNode(Node):
             self.get_logger().warn(f'Busy ({self.state}); ignoring new task.')
             return
         self.current_task = task
+        self.step_skill = select_step_skill(self.skill, task.get('target'))
+        self.active_act_goal_id = None
         self.object_pos = None
         self.target_pos = None
         self.place_xy = None
@@ -769,18 +833,28 @@ class PlannerNode(Node):
 
         if self.object_pos and self.target_pos:
             all_dets = {**self.detect_ema, **detections}
-            desired_yaw = choose_pick_yaw(
-                self.object_pos[:2], obj_name, all_dets,
-                depth_image=self.depth_image,
-                obj_extent=self.object_extent,
-                pick_z=self.object_pos[2])
-            self.pick_yaw = self._best_pick_yaw(self.object_pos, desired_yaw)
             if self.target_info.get('source') != 'table':
                 self.place_xy = list(self.target_pos[:2])
                 if self.target_info.get('source') == '3d':
                     self.place_xy = choose_place_xy(
                         self.target_pos, self.target_info.get('extent'), self.object_extent,
                         all_dets, exclude=(obj_name, tgt_name))
+            step_skill = self.step_skill or select_step_skill(self.skill, tgt_name)
+            self.step_skill = step_skill
+            if step_skill == 'act':
+                self.get_logger().info(
+                    f'Located {obj_name} (height {self.object_height:.3f}) grasp at '
+                    f'{np.round(self.object_pos, 3).tolist()}, {tgt_name} top at '
+                    f'{np.round(self.target_pos, 3).tolist()} ({self.target_info["source"]}), '
+                    f'place at {np.round(self.place_xy, 3).tolist()} -> {ACT_SKILL_STATE}')
+                self._start_act_skill()
+                return
+            desired_yaw = choose_pick_yaw(
+                self.object_pos[:2], obj_name, all_dets,
+                depth_image=self.depth_image,
+                obj_extent=self.object_extent,
+                pick_z=self.object_pos[2])
+            self.pick_yaw = self._best_pick_yaw(self.object_pos, desired_yaw)
             self.get_logger().info(
                 f'Located {obj_name} (height {self.object_height:.3f}, '
                 f'yaw {np.degrees(self.pick_yaw):.0f} deg) grasp at '
@@ -788,6 +862,61 @@ class PlannerNode(Node):
                 f'{np.round(self.target_pos, 3).tolist()} ({self.target_info["source"]}), '
                 f'place at {np.round(self.place_xy, 3).tolist()}')
             self.set_state('MOVING_TO_PICK')
+
+    def _start_act_skill(self):
+        goal_id = self.next_act_goal_id
+        self.next_act_goal_id += 1
+        self.active_act_goal_id = goal_id
+        goal = build_act_goal(
+            goal_id,
+            self.current_task['object'],
+            self.current_task['target'],
+            self.object_pos[:2],
+            self.place_xy,
+            max_seconds=ACT_MAX_SECONDS,
+        )
+        self.prev_cmd = None
+        self.set_state(ACT_SKILL_STATE)
+        self.act_goal_pub.publish(String(data=json.dumps(goal)))
+        self.get_logger().info(f'Dispatched ACT skill goal: {goal}')
+
+    def _leave_act_skill(self, next_state, send_cancel=False):
+        goal_id = self.active_act_goal_id
+        self.active_act_goal_id = None
+        if send_cancel and goal_id is not None:
+            self.act_cancel_pub.publish(String(data=json.dumps({'id': int(goal_id)})))
+        self.prev_cmd = None
+        self.set_state(next_state)
+
+    def act_result_callback(self, msg):
+        if self.state != ACT_SKILL_STATE or self.active_act_goal_id is None:
+            return
+        try:
+            payload = json.loads(msg.data)
+        except json.JSONDecodeError as e:
+            self.get_logger().error(f'ACT result parse error: {e}')
+            return
+        if not isinstance(payload, dict):
+            self.get_logger().error('ACT result message is not a JSON object.')
+            return
+        msg_id = payload.get('id')
+        if isinstance(msg_id, bool) or not isinstance(msg_id, int):
+            return
+        if msg_id != self.active_act_goal_id:
+            return
+        result = payload.get('result')
+        message = payload.get('message', '')
+        steps = payload.get('policy_steps')
+        next_state, send_cancel = map_act_result(result)
+        summary = (
+            f'ACT skill goal {msg_id} finished: result={result!r} '
+            f'steps={steps} msg={message!r} -> {next_state}'
+            f'{" (cancel)" if send_cancel else ""}')
+        if send_cancel:
+            self.get_logger().warn(summary)
+        else:
+            self.get_logger().info(summary)
+        self._leave_act_skill(next_state, send_cancel=send_cancel)
 
     def verify(self, detections):
         obj = detections.get(self.current_task['object'])
@@ -940,6 +1069,14 @@ class PlannerNode(Node):
             if elapsed > VERIFY_TIMEOUT:
                 self.finish('failure', 'FAILURE: placement check', 'object not visible',
                             reason_code='not_found')
+            return
+        if self.state == ACT_SKILL_STATE:
+            if act_goal_timed_out(elapsed, ACT_MAX_SECONDS, ACT_RESULT_GRACE_SECONDS):
+                self.get_logger().warn(
+                    f'ACT skill goal {self.active_act_goal_id} timed out after '
+                    f'{ACT_MAX_SECONDS + ACT_RESULT_GRACE_SECONDS:.0f}s '
+                    '(reason: timeout) -> HOME (cancel)')
+                self._leave_act_skill('HOME', send_cancel=True)
             return
         if self.state not in STATES:
             return

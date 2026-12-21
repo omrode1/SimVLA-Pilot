@@ -68,6 +68,12 @@ vla_ws/src/
   vla_demo/        demo_ui_node.py      interactive web demo (Flask, 127.0.0.1:8080): live camera with
                                         detection overlays, command box, spawn/remove/reset (#10)
                    demo_recorder.py     scripted demo -> MP4
+  vla_skills/      act_skill.py         ROS-free ACT helpers: 12-D state, action -> joint command,
+                                        ReleaseDetector (closed >= 5 steps, then open, then 15 retreat steps)
+                   act_skill_node.py    ACT skill (#24): /skill/act/goal -> policy at 10 Hz on the policy
+                                        cameras -> /joint_commands -> /skill/act/result. Runs under
+                                        venv-lerobot (`python -m vla_skills.act_skill_node`); launched by skill:=act
+  vla_simulation/  policy_cameras.py    the one 224 px front + wrist rendering (demos, eval, ROS sim)
 scripts/eval_planner.py   offline eval of the VLM planner (14 fixed requests)
 scripts/sim_harness.py    ground-truth eval of pick-and-place/stacking: physics + perception + real
                           PlannerNode in one process on sim time, seeded layouts (see Evaluation)
@@ -94,7 +100,9 @@ scripts/check_joints.py   lists Panda joint indices
 | `/camera/image_raw`, `/camera/depth/image_raw`, `/camera/camera_info` | Image (rgb8 / 32FC1 metres, optical-axis depth), CameraInfo | 640x480, vertical FOV 60° |
 | `/joint_commands`, `/joint_states` | Float64MultiArray | 7 arm joints + 2 finger joints |
 | `/clock` | rosgraph_msgs/Clock | simulated time (240 Hz steps) |
-| `/sim/spawn`, `/sim/remove`, `/sim/reset` | String JSON | `{"shape": cube\|cylinder\|ball, "color", "position"?: [x, y]}`, `{"label"}`, `{}` (#10) |
+| `/sim/spawn`, `/sim/remove`, `/sim/reset` | String JSON | `{"shape": cube\|cylinder\|ball, "color", "position"?: [x, y]}`, `{"label"}`, `{}` or `{"seed": N}` (random_layout(N), #24) |
+| `/camera/policy/front`, `/camera/policy/wrist` | Image rgb8 224x224 | ACT inputs, same stamp, 10 Hz; only with sim param `policy_cameras` (skill:=act) |
+| `/skill/act/goal`, `/skill/act/cancel`, `/skill/act/result` | String JSON | `{"id", "object", "target", "object_xy", "target_xy", "max_seconds"}`, `{"id"}`, `{"id", "result": released\|timeout\|error\|cancelled, "message", "policy_steps"}` |
 | `/sim/objects`, `/sim/events` | String JSON | object registry (transient-local; perception builds its HSV ranges from it), spawn/remove events |
 | `/sim/debug/set_pose` | String JSON | testing only (`sim_debug:=True`): `{"label", "position": [x, y, z]}` teleports an object upright |
 
@@ -117,6 +125,11 @@ for p in vla_brain vla_perception vla_simulation; do (cd src/$p && python -m pyt
 ros2 launch vla_simulation vla_system.launch.py use_gui:=False            # VLM planner (default)
 ros2 launch vla_simulation vla_system.launch.py planner:=keyword          # no VLM
 ros2 launch vla_simulation vla_system.launch.py demo:=True    # + web demo at http://127.0.0.1:8080
+ros2 launch vla_simulation vla_system.launch.py skill:=act \
+  checkpoint:=<act run>/checkpoints/030000/pretrained_model   # learned skill for non-table steps (#24)
+# The ACT node runs with <repo>/venv-lerobot/bin/python (found from the launch file's location; set
+# VLA_REPO=<repo> if that fails). The owner's ~/.bashrc sets ROS_DOMAIN_ID=42: give test stacks their
+# own ROS_DOMAIN_ID so they never drive a running demo.
 ros2 topic pub --once /user_command std_msgs/msg/String "{data: 'put the red cube on the platform'}"
 ros2 topic echo /planner/response
 python3 scripts/eval_planner.py -v     # needs Ollama + `ollama pull qwen2.5vl:3b`
@@ -259,7 +272,7 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
 
 ## Status (update with every PR)
 
-As of 2026-12-21 (#22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+As of 2026-12-21 (#24 PR: ACT in ROS; #22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
 - #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
   ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
@@ -272,13 +285,18 @@ As of 2026-12-21 (#22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / 
   26/26 (2 runs; table cases 5/5). Replan prompts carry no `On:` line: with it the 3B model dropped the
   last step of the tower replan (6/7). ROS demo E2E: red -> platform, cyan -> red, orange -> cyan, then
   "unstack orange cyan and red off the blue platform" -> done, all three on the table (ground truth), 80 s.
+- #24 ACT in the ROS stack (skill:=act, keyword planner, steps sent on /task_plan, layouts 0-9 via
+  `/sim/reset {"seed": N}`, ground truth from /sim/debug/poses): **42/50** (platform 30/30, stack 12/20)
+  vs 43/50 in the eval sim; **0 false successes**, 3 false failures (2 stacks 2.2-2.8 cm off that ground
+  truth accepts, 1 upright cylinder reported "fell over"). Median 36 s wall per step. Policy cameras halve
+  the sim speed (real-time factor 0.87 -> 0.45 headless), so they are on only with skill:=act.
 - #22 ACT skill (task code = object/target xy in the state, 596 demos, 60k steps x batch 8, loss
   ~0.05): **step 30k 43/50 (86%)** on eval layouts 0-9 x 5 tasks: platform 30/30, stack 13/20 (reached
   50/50, lifted 49/50, median closest EE-object 7 mm); 60k 39/50 (platform 29/30, stack 10/20). Every
   stack failure ends on the floor 5-14 cm from the target cube (placed beside it / slid off). Earlier:
   single-task ACT red -> platform (111 demos) 18/20 at 30k, 15/20 at 50k; one-hot task code 1-2/50;
   ACT overfit on 10 demos 7/10 where SmolVLA got 2/10. Runs outside git: `~/Om/simvla-data/train_act_xy`,
-  `eval/act_xy_*`, dataset `simvla_pick_place_xy`. Not yet wired into ROS (the skill executor is still scripted).
+  `eval/act_xy_*`, dataset `simvla_pick_place_xy`. Runs in ROS since #24 (skill:=act).
 - #12 SmolVLA (smolvla_base, frozen vision, expert-only, 20k steps x batch 8 = 3.2 epochs, 4 h local):
   loss 2.37 -> 0.07. Closed loop, eval layouts, all 5 tasks: step 5k 1/20, 10k 0/20, **20k 1/50 (2%)**
   (reached object xy < 3 cm 23/50, lifted 1/50, median closest EE-object 7.7 cm). Behaviour: goes to the
@@ -307,7 +325,7 @@ As of 2026-12-21 (#22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / 
   whole run takes 75 s (161 s on CPU): first plan with image 16.6 s, replan 2.8 s (was ~53 s).
 - Ollama runs on the GPU (#7, official installer v0.40.24): peak VRAM 4.2 / 6 GB with the full stack.
 - VLM eval: plan 14/14, replan 7/7, median 0.7 s per call on GPU (3.3 s / 7.4 s on CPU).
-- Tests: 259 unit/lint tests pass (vla_brain 174, vla_perception 46, vla_simulation 39).
+- Tests: 349 unit/lint tests pass (vla_brain 233, vla_perception 51, vla_simulation 51, vla_skills 12).
 
 ## Known issues / next steps (in priority order)
 
@@ -328,9 +346,8 @@ As of 2026-12-21 (#22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / 
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
-9. Learned skill: ACT (#22) does 86% in the eval sim; stacking is the weak part (13/20, misplaced
-   onto the floor) and later checkpoints overfit (60k < 30k). Next: wire ACT into the ROS skill executor
-   behind the `/task_plan` interface (xy from perception), more stacking demos or coupled-finger demos
+9. Learned skill: ACT (#22, in ROS since #24) does 84-86%; `table` steps stay scripted (no ACT demos); stacking is the weak part (13/20, misplaced
+   onto the floor) and later checkpoints overfit (60k < 30k). Next: more stacking demos or coupled-finger demos
    (#19: `PolicyEvalSim` and the demos are still uncoupled), DAgger on stacking.
    SmolVLA skill (#12) does not grasp (2%). Tried without gain: unfrozen vision encoder, chunk-relative
    actions (per-frame deltas are invalid). Remaining candidates: DAgger-style relabelling with the

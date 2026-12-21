@@ -12,19 +12,9 @@ import numpy as np
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 
 RECORD_HZ = 10
-IMAGE_SIZE = 224
-EE_LINK = 11  # panda_grasptarget in pybullet_data's panda.urdf
 NUM_ARM_JOINTS = 7
 STATE_DIM = 8  # 7 arm joints + gripper width
 ACTION_DIM = 8  # 7 commanded arm joints + gripper command (1.0=close, 0.0=open)
-
-# Wrist camera mounted just forward/behind panda_grasptarget looking along approach axis (+z).
-WRIST_FOV_DEG = 80.0
-WRIST_NEAR = 0.01
-WRIST_FAR = 2.0
-WRIST_OFFSET_X = 0.06
-WRIST_OFFSET_BACK = 0.045
-WRIST_LOOK_AHEAD = 0.06
 
 GRIPPER_OPEN_THRESHOLD = 0.02  # per-finger threshold separating open (0.04) vs close (0.0)
 
@@ -108,6 +98,9 @@ def validate_episode_arrays(
     action: np.ndarray,
 ) -> None:
     """Validate shapes and dtypes of recorded raw episode arrays."""
+    _add_repo_paths()
+    from vla_simulation.policy_cameras import IMAGE_SIZE
+
     t = front.shape[0]
     if t == 0:
         raise ValueError('Episode has zero frames')
@@ -141,7 +134,7 @@ def _create_recording_session(layout: list[dict]):
     _add_repo_paths()
     import pybullet as p
     from sim_harness import SimSession
-    from vla_perception import camera_model
+    from vla_simulation.policy_cameras import IMAGE_SIZE, render_policy_cameras
     from vla_simulation.simulation_node import (
         HOME_JOINTS,
         PHYSICS_HZ,
@@ -154,20 +147,6 @@ def _create_recording_session(layout: list[dict]):
 
         def __init__(self, ep_layout: list[dict]):
             super().__init__(ep_layout, inject_mode='none', inject_seed=0)
-            self._front_view = camera_model.view_matrix()
-            # Reuse camera_model FOV/near/far with square aspect so 224x224 is unstretched.
-            self._front_proj = list(p.computeProjectionMatrixFOV(
-                fov=camera_model.FOV_DEG,
-                aspect=1.0,
-                nearVal=camera_model.NEAR,
-                farVal=camera_model.FAR,
-            ))
-            self._wrist_proj = list(p.computeProjectionMatrixFOV(
-                fov=WRIST_FOV_DEG,
-                aspect=1.0,
-                nearVal=WRIST_NEAR,
-                farVal=WRIST_FAR,
-            ))
             self._last_action = np.zeros(ACTION_DIM, dtype=np.float32)
             self._last_action[:NUM_ARM_JOINTS] = np.asarray(HOME_JOINTS, dtype=np.float32)
             self._last_action[NUM_ARM_JOINTS] = 0.0
@@ -189,38 +168,6 @@ def _create_recording_session(layout: list[dict]):
                 )
             super()._on_joint_command(msg)
 
-        def _render_rgb(self, view_matrix: list[float], proj_matrix: list[float]) -> np.ndarray:
-            images = p.getCameraImage(
-                IMAGE_SIZE,
-                IMAGE_SIZE,
-                view_matrix,
-                proj_matrix,
-                renderer=p.ER_TINY_RENDERER,
-                physicsClientId=self.sim_client,
-            )
-            return np.reshape(images[2], (IMAGE_SIZE, IMAGE_SIZE, 4))[:, :, :3].astype(np.uint8)
-
-        def _wrist_view_matrix(self) -> list[float]:
-            link_state = p.getLinkState(
-                self.robot_id,
-                EE_LINK,
-                computeForwardKinematics=True,
-                physicsClientId=self.sim_client,
-            )
-            pos = np.asarray(link_state[4], dtype=np.float64)
-            rot = np.asarray(p.getMatrixFromQuaternion(link_state[5]), dtype=np.float64).reshape(
-                3, 3)
-            x_axis = rot[:, 0]
-            approach = rot[:, 2]
-            eye = pos + WRIST_OFFSET_X * x_axis - WRIST_OFFSET_BACK * approach
-            target = pos + WRIST_LOOK_AHEAD * approach
-            up = -x_axis
-            return list(p.computeViewMatrix(
-                cameraEyePosition=eye.tolist(),
-                cameraTargetPosition=target.tolist(),
-                cameraUpVector=up.tolist(),
-            ))
-
         def _measure_state(self) -> np.ndarray:
             states = p.getJointStates(
                 self.robot_id,
@@ -232,8 +179,7 @@ def _create_recording_session(layout: list[dict]):
             return np.asarray(arm + [gripper_width], dtype=np.float32)
 
         def _record_frame(self) -> None:
-            front = self._render_rgb(self._front_view, self._front_proj)
-            wrist = self._render_rgb(self._wrist_view_matrix(), self._wrist_proj)
+            front, wrist = render_policy_cameras(p, self.robot_id, client_id=self.sim_client)
             state = self._measure_state()
             action = self._last_action.copy()
             self._frames_front.append(front)

@@ -34,6 +34,10 @@ if _DATAGEN_DIR not in sys.path:
     sys.path.insert(0, _DATAGEN_DIR)
 
 from task_code import TASK_CODE_DIM, task_code  # noqa: E402, I100
+from vla_simulation.policy_cameras import (  # noqa: E402, I100
+    EE_LINK,
+    render_policy_cameras,
+)
 
 # Copied from vla_simulation/simulation_node.py so this file imports no rclpy.
 PHYSICS_HZ = 240
@@ -57,20 +61,12 @@ GRIPPER_OPEN_WIDTH_THRESHOLD = 0.05  # sum of two finger joints
 # Copied from scripts/datagen/generate_demos.py for identical cameras and timing.
 POLICY_HZ = 10
 STEPS_PER_ACTION = PHYSICS_HZ // POLICY_HZ
-IMAGE_SIZE = 224
-EE_LINK = 11  # panda_grasptarget in pybullet_data's panda.urdf
 STATE_DIM = 8
 ACTION_DIM = 8
 # 'chunk': the arm part of every action in a predicted chunk is relative to the measured joints
 # at the chunk's first step (train_smolvla.py --chunk-relative). Per-frame deltas against the live
 # state were tried in run3 and fail even when replaying the expert (drift 0.2-0.44 rad, #12).
 ACTION_MODES = ('absolute', 'chunk')
-WRIST_FOV_DEG = 80.0
-WRIST_NEAR = 0.01
-WRIST_FAR = 2.0
-WRIST_OFFSET_X = 0.06
-WRIST_OFFSET_BACK = 0.045
-WRIST_LOOK_AHEAD = 0.06
 
 # Copied from scripts/sim_harness.py for identical ground-truth evaluation.
 SETTLE_SIM_SECONDS = 1.0
@@ -293,7 +289,6 @@ class PolicyEvalSim:
     def __init__(self, layout: list[dict]):
         import pybullet as p
         import pybullet_data
-        from vla_perception import camera_model
         from vla_simulation.scene import spawn_scene
 
         self._p = p
@@ -327,19 +322,6 @@ class PolicyEvalSim:
                 )
 
         self.body_ids = spawn_scene(layout, client_id=self.client_id)
-        self._front_view = camera_model.view_matrix()
-        self._front_proj = list(p.computeProjectionMatrixFOV(
-            fov=camera_model.FOV_DEG,
-            aspect=1.0,
-            nearVal=camera_model.NEAR,
-            farVal=camera_model.FAR,
-        ))
-        self._wrist_proj = list(p.computeProjectionMatrixFOV(
-            fov=WRIST_FOV_DEG,
-            aspect=1.0,
-            nearVal=WRIST_NEAR,
-            farVal=WRIST_FAR,
-        ))
         self.step_count = 0
 
     def close(self) -> None:
@@ -391,43 +373,9 @@ class PolicyEvalSim:
             list(HOME_JOINTS), [FINGER_OPEN_TARGET, FINGER_OPEN_TARGET])
         self.step_physics(int(round(seconds * PHYSICS_HZ)))
 
-    def _render_rgb(self, view_matrix: list[float], proj_matrix: list[float]) -> np.ndarray:
-        images = self._p.getCameraImage(
-            IMAGE_SIZE,
-            IMAGE_SIZE,
-            view_matrix,
-            proj_matrix,
-            renderer=self._p.ER_TINY_RENDERER,
-            physicsClientId=self.client_id,
-        )
-        return np.reshape(images[2], (IMAGE_SIZE, IMAGE_SIZE, 4))[:, :, :3].astype(np.uint8)
-
-    def _wrist_view_matrix(self) -> list[float]:
-        p = self._p
-        link_state = p.getLinkState(
-            self.robot_id,
-            EE_LINK,
-            computeForwardKinematics=True,
-            physicsClientId=self.client_id,
-        )
-        pos = np.asarray(link_state[4], dtype=np.float64)
-        rot = np.asarray(p.getMatrixFromQuaternion(link_state[5]), dtype=np.float64).reshape(3, 3)
-        x_axis = rot[:, 0]
-        approach = rot[:, 2]
-        eye = pos + WRIST_OFFSET_X * x_axis - WRIST_OFFSET_BACK * approach
-        target = pos + WRIST_LOOK_AHEAD * approach
-        up = -x_axis
-        return list(p.computeViewMatrix(
-            cameraEyePosition=eye.tolist(),
-            cameraTargetPosition=target.tolist(),
-            cameraUpVector=up.tolist(),
-        ))
-
     def render_cameras(self) -> tuple[np.ndarray, np.ndarray]:
         """Return (front_rgb, wrist_rgb) uint8 (224, 224, 3) arrays."""
-        front = self._render_rgb(self._front_view, self._front_proj)
-        wrist = self._render_rgb(self._wrist_view_matrix(), self._wrist_proj)
-        return front, wrist
+        return render_policy_cameras(self._p, self.robot_id, client_id=self.client_id)
 
     def measure_state(self) -> np.ndarray:
         """Return float32[8]: 7 arm joint angles + gripper width (sum of fingers)."""

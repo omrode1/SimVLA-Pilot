@@ -16,6 +16,7 @@ from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float64MultiArray, String
 
+from vla_simulation.policy_cameras import render_policy_cameras
 from vla_simulation.scene import (
     DEFAULT_LAYOUT,
     find_free_spawn_position,
@@ -25,6 +26,7 @@ from vla_simulation.scene import (
     object_half_height,
     random_layout,
     RESERVED_COLORS,
+    reset_layout,
     SHAPE_CATALOG,
     spawn_object,
     spawn_scene,
@@ -98,6 +100,11 @@ class VLASimulationNode(Node):
         # Testing only: lets an end-to-end test inject failures by moving objects.
         self.declare_parameter('debug_topics', False)
         self.debug_topics = self.get_parameter('debug_topics').get_parameter_value().bool_value
+        # Off by default so existing stacks pay no extra software-render cost.
+        self.declare_parameter('policy_cameras', False)
+        self.policy_cameras = (
+            self.get_parameter('policy_cameras').get_parameter_value().bool_value
+        )
 
         self.physics_client = p.connect(p.GUI if self.use_gui else p.DIRECT)
         p.setAdditionalSearchPath(pybullet_data.getDataPath())
@@ -168,6 +175,9 @@ class VLASimulationNode(Node):
         self.image_pub = self.create_publisher(Image, '/camera/image_raw', 10)
         self.depth_pub = self.create_publisher(Image, '/camera/depth/image_raw', 10)
         self.cam_info_pub = self.create_publisher(CameraInfo, '/camera/camera_info', 10)
+        if self.policy_cameras:
+            self.policy_front_pub = self.create_publisher(Image, '/camera/policy/front', 10)
+            self.policy_wrist_pub = self.create_publisher(Image, '/camera/policy/wrist', 10)
 
         # Fixed camera above the table, looking down at an angle.
         self.view_matrix = p.computeViewMatrixFromYawPitchRoll(
@@ -236,7 +246,7 @@ class VLASimulationNode(Node):
             elif kind == 'remove':
                 self._handle_remove(raw)
             elif kind == 'reset':
-                self._handle_reset()
+                self._handle_reset(raw)
             elif kind == 'get_poses':
                 self._handle_get_poses()
 
@@ -328,13 +338,14 @@ class VLASimulationNode(Node):
         self.get_logger().info(msg)
         self._publish_event(True, msg, label=label)
 
-    def _handle_reset(self):
+    def _handle_reset(self, raw: str = ''):
         for body_id in self.scene_bodies.values():
             p.removeBody(body_id, physicsClientId=self.physics_client)
         self.scene_bodies.clear()
         self.scene_objects.clear()
-        self.spawn_scene(layout=DEFAULT_LAYOUT)
-        self._publish_event(True, 'Scene reset to default layout.')
+        layout, description = reset_layout(raw)
+        self.spawn_scene(layout=layout)
+        self._publish_event(True, f'Scene reset to {description}.')
 
     def _handle_get_poses(self):
         poses = {}
@@ -427,6 +438,19 @@ class VLASimulationNode(Node):
         depth_msg.step = CAM_WIDTH * 4
         depth_msg.data = depth_m.astype(np.float32).tobytes()
         self.depth_pub.publish(depth_msg)
+
+        if self.policy_cameras:
+            # Always use ER_TINY_RENDERER here, even with the GUI, to match demos/eval.
+            front_rgb, wrist_rgb = render_policy_cameras(
+                p, self.robot_id, client_id=self.physics_client)
+            for pub, frame_id, policy_rgb in (
+                (self.policy_front_pub, 'policy_front', front_rgb),
+                (self.policy_wrist_pub, 'policy_wrist', wrist_rgb),
+            ):
+                policy_msg = self.bridge.cv2_to_imgmsg(policy_rgb, encoding='rgb8')
+                policy_msg.header.stamp = ros_image.header.stamp
+                policy_msg.header.frame_id = frame_id
+                pub.publish(policy_msg)
 
     def publish_joint_states(self):
         states = p.getJointStates(self.robot_id, self.movable_joints)
