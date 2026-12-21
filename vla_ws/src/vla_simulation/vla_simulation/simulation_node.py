@@ -26,6 +26,7 @@ from vla_simulation.scene import (
     object_half_height,
     random_layout,
     RESERVED_COLORS,
+    reset_layout,
     SHAPE_CATALOG,
     spawn_object,
     spawn_scene,
@@ -245,7 +246,7 @@ class VLASimulationNode(Node):
             elif kind == 'remove':
                 self._handle_remove(raw)
             elif kind == 'reset':
-                self._handle_reset()
+                self._handle_reset(raw)
             elif kind == 'get_poses':
                 self._handle_get_poses()
 
@@ -337,13 +338,14 @@ class VLASimulationNode(Node):
         self.get_logger().info(msg)
         self._publish_event(True, msg, label=label)
 
-    def _handle_reset(self):
+    def _handle_reset(self, raw: str = ''):
         for body_id in self.scene_bodies.values():
             p.removeBody(body_id, physicsClientId=self.physics_client)
         self.scene_bodies.clear()
         self.scene_objects.clear()
-        self.spawn_scene(layout=DEFAULT_LAYOUT)
-        self._publish_event(True, 'Scene reset to default layout.')
+        layout, description = reset_layout(raw)
+        self.spawn_scene(layout=layout)
+        self._publish_event(True, f'Scene reset to {description}.')
 
     def _handle_get_poses(self):
         poses = {}

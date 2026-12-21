@@ -19,6 +19,7 @@ from vla_simulation.scene import (  # noqa: E402
     random_layout,
     RANDOM_X_RANGE,
     RANDOM_Y_RANGE,
+    reset_layout,
     spawn_scene,
 )
 
@@ -98,3 +99,11 @@ def test_object_size_helpers():
 
     assert object_half_height(cup) == pytest.approx(0.045)
     assert object_half_extents_xy(cup) == pytest.approx((0.035, 0.035))
+
+
+def test_reset_layout_seed_or_default():
+    layout, desc = reset_layout('{"seed": 3}')
+    assert layout == random_layout(3) and desc == 'random layout 3'
+    for raw in ('', '{}', 'not json', '{"seed": "3"}', '{"seed": true}', '[1]'):
+        layout, desc = reset_layout(raw)
+        assert layout == [dict(obj) for obj in DEFAULT_LAYOUT] and desc == 'default layout'

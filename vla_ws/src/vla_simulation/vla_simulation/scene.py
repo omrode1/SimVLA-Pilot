@@ -1,6 +1,7 @@
 """Pure PyBullet scene definitions and spawning helpers (no ROS dependencies)."""
 
 import copy
+import json
 
 import numpy as np
 import pybullet as p
@@ -298,6 +299,23 @@ def _spawn_object(obj: dict, client_id: int) -> int:
 def spawn_object(obj: dict, client_id: int = 0) -> int:
     """Spawn a single scene object in PyBullet and return its body ID."""
     return _spawn_object(obj, client_id)
+
+
+def reset_layout(raw: str) -> tuple[list[dict], str]:
+    """
+    Return (layout, description) for a /sim/reset payload.
+
+    '{}' or anything without an integer 'seed' gives DEFAULT_LAYOUT; {"seed": N} gives
+    random_layout(N), so a test can replay the evaluation layouts through ROS.
+    """
+    try:
+        data = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        data = {}
+    seed = data.get('seed') if isinstance(data, dict) else None
+    if isinstance(seed, int) and not isinstance(seed, bool):
+        return random_layout(seed), f'random layout {seed}'
+    return [dict(obj) for obj in DEFAULT_LAYOUT], 'default layout'
 
 
 def spawn_scene(layout, client_id: int = 0) -> dict[str, int]:
