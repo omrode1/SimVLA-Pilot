@@ -148,6 +148,28 @@ def test_sim_cameras_and_evaluate_placement() -> None:
         sim.close()
 
 
+def test_policy_eval_sim_matches_shared_policy_cameras() -> None:
+    """PolicyEvalSim renders bit-identically to policy_cameras across poses."""
+    from vla_simulation import policy_cameras
+    from vla_simulation.scene import random_layout
+
+    sim = ev.PolicyEvalSim(random_layout(7))
+    try:
+        for pose in (
+            ev.HOME_JOINTS,
+            [0.25, -0.4, -0.2, -1.9, 0.3, 1.4, 0.5],
+        ):
+            for i, q in enumerate(pose):
+                sim._p.resetJointState(sim.robot_id, i, q, physicsClientId=sim.client_id)
+            front, wrist = sim.render_cameras()
+            ref_front, ref_wrist = policy_cameras.render_policy_cameras(
+                sim._p, sim.robot_id, client_id=sim.client_id)
+            assert np.array_equal(front, ref_front)
+            assert np.array_equal(wrist, ref_wrist)
+    finally:
+        sim.close()
+
+
 def test_summarize_results() -> None:
     """Summary aggregates overall and per-task-type metrics accurately."""
     eps = [
@@ -174,6 +196,7 @@ def main() -> int:
         test_build_policy_observation,
         test_policy_uses_task_code,
         test_sim_cameras_and_evaluate_placement,
+        test_policy_eval_sim_matches_shared_policy_cameras,
         test_summarize_results,
     ]
     for fn in tests:
