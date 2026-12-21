@@ -48,8 +48,8 @@ that changes behaviour, decisions or status must update the relevant section her
 ROS 2 Jazzy + PyBullet sandbox: a Franka Panda on a tabletop that takes a natural-language request
 ("put the red cube on the platform, then stack the green one on it") and executes it.
 **Goal:** a real "prompt in → robot does the task" system. Chosen architecture (decided 2026-12-18):
-hierarchical — **local VLM planner** → skill executor (scripted pick-and-place now; a fine-tuned
-SmolVLA policy later) → verifier. It is a modular pipeline today, not an end-to-end learned VLA.
+hierarchical — **local VLM planner** → skill executor (scripted pick-and-place now; a learned
+ACT policy later, #22; SmolVLA was tried first, #12) → verifier. It is a modular pipeline today, not an end-to-end learned VLA.
 
 ## Layout
 
@@ -75,7 +75,8 @@ scripts/e2e/inject_drop.py  ROS end-to-end failure injection (needs launch arg s
 scripts/datagen/          demo generator for imitation learning (#11): generate_demos.py records scripted-
                           expert episodes (front + wrist camera 224 px, state/action 8-D, 10 Hz);
                           to_lerobot.py (run with venv-lerobot) writes a LeRobot v0.7 dataset
-scripts/policy_eval/      SmolVLA (#12): eval_smolvla.py closed-loop eval of a checkpoint in the harness
+scripts/policy_eval/      learned skills (#12 SmolVLA, #22 ACT): eval_smolvla.py closed-loop eval of any
+                          LeRobot checkpoint (type read from config.json) in the harness
                           physics with ground truth (ROS-free, venv-lerobot); diagnose.py replays expert
                           actions / scores open-loop on training frames; colab_train.* (Colab, unreliable)
 scripts/check_joints.py   lists Panda joint indices
@@ -145,6 +146,18 @@ Demonstrations (#11; training seeds start at 1000, layouts 0-19 stay for evaluat
 ```bash
 python scripts/datagen/generate_demos.py --seeds 1000-1119 --out data/raw/w0   # one worker; run several
 venv-lerobot/bin/python scripts/datagen/to_lerobot.py --raw data/raw --root <dataset dir> --overwrite
+# --task-code appends [object x, y, target x, y] (metres, from random_layout(seed)) to observation.state
+# (8 -> 12-D) for policies without language input (ACT); scripts/datagen/task_code.py
+```
+ACT skill (#22; ~7 step/s at batch 8 on the 3050, 60k steps ~2.4 h; the evaluator detects the 12-D
+state and appends the task code itself):
+```bash
+venv-lerobot/bin/lerobot-train --policy.type=act --policy.chunk_size=50 --policy.n_action_steps=50 \
+  --policy.device=cuda --dataset.repo_id=local/simvla_pick_place_xy --dataset.root=<--task-code dataset> \
+  --batch_size=8 --steps=60000 --save_freq=30000 --num_workers=4 --seed=1000 --output_dir=<run dir> \
+  --policy.push_to_hub=false --trackio.enable=false
+venv-lerobot/bin/python scripts/policy_eval/eval_smolvla.py --checkpoint <run dir>/checkpoints/030000/pretrained_model \
+  --seeds 0-9 --tasks all --device cuda --out <out>/results.json      # ~12 s/episode
 ```
 `venv-lerobot` is a separate venv with `lerobot[smolvla,dataset,training]==0.7.1` (torch CUDA); `data/`
 is gitignored. Never let LeRobot log or push to the Hub: pass `--trackio.enable=false` and
@@ -237,11 +250,16 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   the whole tower, which would pick the red cube back off the platform).
 - **Model choice**: target hardware is an RTX 3050 Laptop 6 GB VRAM / 16 GB RAM. `qwen2.5vl:3b`
   (~3 GB) fits alongside YOLO and the sim. pi0/pi0.5, OpenVLA, GR00T do not fit locally;
-  SmolVLA (~450M) is the planned learned-policy candidate (fine-tune on demos from the scripted planner).
+  SmolVLA (~450M) was the first learned-skill candidate (#12, 2%); ACT (~50M, trained from scratch on
+  the scripted demos) replaced it (#22, 86%).
+- **ACT task code = object/target xy, not a one-hot (#22)**: ACT has no language input. A one-hot
+  (object, target) code in the state was ignored (all 5 codes gave the same trajectory from one frame,
+  closing between the objects: 1-2/50). Positions work (43/50) and the ROS stack already has them from
+  perception.
 
 ## Status (update with every PR)
 
-As of 2026-12-20 (#19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+As of 2026-12-21 (#22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
 - #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
   ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
@@ -254,6 +272,13 @@ As of 2026-12-20 (#19 PR: coupled fingers; #17 PR: unstack / table target; #12 P
   26/26 (2 runs; table cases 5/5). Replan prompts carry no `On:` line: with it the 3B model dropped the
   last step of the tower replan (6/7). ROS demo E2E: red -> platform, cyan -> red, orange -> cyan, then
   "unstack orange cyan and red off the blue platform" -> done, all three on the table (ground truth), 80 s.
+- #22 ACT skill (task code = object/target xy in the state, 596 demos, 60k steps x batch 8, loss
+  ~0.05): **step 30k 43/50 (86%)** on eval layouts 0-9 x 5 tasks: platform 30/30, stack 13/20 (reached
+  50/50, lifted 49/50, median closest EE-object 7 mm); 60k 39/50 (platform 29/30, stack 10/20). Every
+  stack failure ends on the floor 5-14 cm from the target cube (placed beside it / slid off). Earlier:
+  single-task ACT red -> platform (111 demos) 18/20 at 30k, 15/20 at 50k; one-hot task code 1-2/50;
+  ACT overfit on 10 demos 7/10 where SmolVLA got 2/10. Runs outside git: `~/Om/simvla-data/train_act_xy`,
+  `eval/act_xy_*`, dataset `simvla_pick_place_xy`. Not yet wired into ROS (the skill executor is still scripted).
 - #12 SmolVLA (smolvla_base, frozen vision, expert-only, 20k steps x batch 8 = 3.2 epochs, 4 h local):
   loss 2.37 -> 0.07. Closed loop, eval layouts, all 5 tasks: step 5k 1/20, 10k 0/20, **20k 1/50 (2%)**
   (reached object xy < 3 cm 23/50, lifted 1/50, median closest EE-object 7.7 cm). Behaviour: goes to the
@@ -303,12 +328,16 @@ As of 2026-12-20 (#19 PR: coupled fingers; #17 PR: unstack / table target; #12 P
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
-9. SmolVLA skill (#12) does not grasp (2%). Tried without gain: unfrozen vision encoder, chunk-relative
+9. Learned skill: ACT (#22) does 86% in the eval sim; stacking is the weak part (13/20, misplaced
+   onto the floor) and later checkpoints overfit (60k < 30k). Next: wire ACT into the ROS skill executor
+   behind the `/task_plan` interface (xy from perception), more stacking demos or coupled-finger demos
+   (#19: `PolicyEvalSim` and the demos are still uncoupled), DAgger on stacking.
+   SmolVLA skill (#12) does not grasp (2%). Tried without gain: unfrozen vision encoder, chunk-relative
    actions (per-frame deltas are invalid). Remaining candidates: DAgger-style relabelling with the
    scripted expert / perturbed starts (closed-loop error compounding is the suspected cause), more data
    near the grasp, longer training, coupled-finger demos (#19; regenerate the dataset, couple
    `PolicyEvalSim` too). Re-evaluate with `eval_smolvla.py` (reached/lifted columns).
 
 Roadmap after that: LeRobot data engine (randomised scenes, scripted
-expert, wrist camera) → fine-tune SmolVLA as a skill behind the same interface → compare against the
+expert, wrist camera) → learned skill (ACT, #22) behind the same interface → compare against the
 scripted baseline.
