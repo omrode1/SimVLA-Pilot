@@ -6,8 +6,13 @@ import glob
 import json
 import os
 import shutil
+import sys
 
 import numpy as np
+from task_code import TASK_CODE_NAMES, task_code
+
+_SIM_PKG = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), '..', '..', 'vla_ws', 'src', 'vla_simulation')
 
 DEFAULT_REPO_ID = 'local/simvla_pick_place'
 DEFAULT_ROOT = 'data/lerobot/simvla_pick_place'
@@ -27,8 +32,9 @@ JOINT_NAMES = [
 ]
 
 
-def build_features() -> dict:
-    """Return the LeRobot feature specification dict."""
+def build_features(with_task_code: bool = False) -> dict:
+    """Return the LeRobot feature specification dict (state + task code if with_task_code)."""
+    state_names = list(JOINT_NAMES) + (list(TASK_CODE_NAMES) if with_task_code else [])
     return {
         'observation.images.front': {
             'dtype': 'video',
@@ -42,8 +48,8 @@ def build_features() -> dict:
         },
         'observation.state': {
             'dtype': 'float32',
-            'shape': (len(JOINT_NAMES),),
-            'names': list(JOINT_NAMES),
+            'shape': (len(state_names),),
+            'names': state_names,
         },
         'action': {
             'dtype': 'float32',
@@ -73,8 +79,18 @@ def convert_to_lerobot(
     fps: int = DEFAULT_FPS,
     robot_type: str = DEFAULT_ROBOT_TYPE,
     overwrite: bool = False,
+    with_task_code: bool = False,
 ) -> int:
-    """Convert all raw episodes under raw_dir into a LeRobotDataset at root."""
+    """
+    Convert all raw episodes under raw_dir into a LeRobotDataset at root.
+
+    with_task_code appends the episode's task code (task_code.py: object and target xy from
+    the seed's layout) to every observation.state, for policies without language input (ACT).
+    """
+    if with_task_code:
+        if _SIM_PKG not in sys.path:
+            sys.path.insert(0, _SIM_PKG)
+        from vla_simulation.scene import random_layout
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
 
     pairs = find_raw_episodes(raw_dir)
@@ -94,7 +110,7 @@ def convert_to_lerobot(
         root=root,
         robot_type=robot_type,
         use_videos=True,
-        features=build_features(),
+        features=build_features(with_task_code),
     )
 
     total_frames = 0
@@ -107,6 +123,9 @@ def convert_to_lerobot(
             wrist = data['wrist']
             state = data['state']
             action = data['action']
+        if with_task_code:
+            code = task_code(random_layout(int(meta['seed'])), meta['object'], meta['target'])
+            state = np.concatenate([state, np.tile(code, (state.shape[0], 1))], axis=1)
 
         n_frames = int(front.shape[0])
         for i in range(n_frames):
@@ -156,6 +175,11 @@ def main(argv: list[str] | None = None) -> int:
         help=f'Dataset frames per second (default: {DEFAULT_FPS}).',
     )
     parser.add_argument(
+        '--task-code',
+        action='store_true',
+        help='Append the task code (object and target xy) to observation.state (ACT).',
+    )
+    parser.add_argument(
         '--overwrite',
         action='store_true',
         help='Remove existing output directory before creating the dataset.',
@@ -167,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_id=args.repo_id,
         fps=args.fps,
         overwrite=args.overwrite,
+        with_task_code=args.task_code,
     )
     return 0
 

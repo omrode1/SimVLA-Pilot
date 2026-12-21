@@ -102,6 +102,29 @@ def test_build_policy_observation() -> None:
     assert abs(float(obs['observation.images.wrist'].min()) - 0.0) < 1e-6
     assert tuple(obs['observation.state'].shape) == (8,)
     assert obs['task'] == 'put the red cube on the blue platform'
+    code = np.array([0.5, -0.1, 0.4, -0.2], dtype=np.float32)
+    coded = ev.build_policy_observation(front, wrist, state, 'x', code)
+    assert tuple(coded['observation.state'].shape) == (8 + ev.TASK_CODE_DIM,)
+    assert np.allclose(coded['observation.state'][:8].numpy(), state)
+    assert np.allclose(coded['observation.state'][8:].numpy(), code)
+
+
+def test_policy_uses_task_code() -> None:
+    """The task code is used exactly when the checkpoint state is 8 + TASK_CODE_DIM wide."""
+    from types import SimpleNamespace
+
+    def fake(dim, policy_type='act'):
+        feat = {'observation.state': SimpleNamespace(shape=(dim,))}
+        return SimpleNamespace(config=SimpleNamespace(input_features=feat, type=policy_type))
+
+    assert ev.policy_uses_task_code(fake(6, 'smolvla')) is False  # base model's state shape
+    assert ev.policy_uses_task_code(fake(8)) is False
+    assert ev.policy_uses_task_code(fake(8 + ev.TASK_CODE_DIM)) is True
+    try:
+        ev.policy_uses_task_code(fake(10))
+        raise AssertionError('Expected ValueError for an unknown state size')
+    except ValueError:
+        pass
 
 
 def test_sim_cameras_and_evaluate_placement() -> None:
@@ -149,6 +172,7 @@ def main() -> int:
         test_action_to_joint_targets,
         test_chunk_relative_round_trip_and_stats,
         test_build_policy_observation,
+        test_policy_uses_task_code,
         test_sim_cameras_and_evaluate_placement,
         test_summarize_results,
     ]
