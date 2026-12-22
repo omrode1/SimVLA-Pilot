@@ -93,6 +93,8 @@ class VLASimulationNode(Node):
             if info[2] != p.JOINT_FIXED:
                 self.movable_joints.append(i)
             if b'finger' in info[1]:
+                # Start open like the demos: ACT reads a closed gripper as 'already holding' (#26).
+                p.resetJointState(self.robot_id, i, info[9])
                 p.changeDynamics(self.robot_id, i, lateralFriction=2.0, spinningFriction=0.1)
         if len(self.movable_joints) >= NUM_ARM_JOINTS + 2:
             self.finger_gear_id = couple_panda_fingers(

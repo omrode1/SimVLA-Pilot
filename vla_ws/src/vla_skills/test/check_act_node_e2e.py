@@ -113,6 +113,7 @@ def main() -> None:
             'target': 'blue_platform',
             'object_xy': [0.45, -0.10],
             'target_xy': [0.55, 0.15],
+            'target_top_z': 0.05,
             'max_seconds': 1.0,
         }
         node.goal_pub.publish(String(data=json.dumps(goal)))

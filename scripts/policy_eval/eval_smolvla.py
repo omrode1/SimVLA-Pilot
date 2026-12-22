@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for _pkg in ('vla_simulation', 'vla_perception'):
+for _pkg in ('vla_simulation', 'vla_perception', 'vla_skills'):
     _pkg_dir = str(REPO_ROOT / 'vla_ws' / 'src' / _pkg)
     if _pkg_dir not in sys.path:
         sys.path.insert(0, _pkg_dir)
@@ -581,6 +581,7 @@ def run_episode(
     video_path: Path | None = None,
     layout_mode: str = 'random',
     action_mode: str = 'absolute',
+    place_correction: bool = False,
 ) -> dict[str, Any]:
     """Run one closed-loop episode and return metrics + action/state diagnostics."""
     import torch
@@ -592,6 +593,13 @@ def run_episode(
         else random_layout(seed)
     )
     sim = PolicyEvalSim(layout)
+    corrector = None
+    if place_correction:
+        from vla_simulation.scene import object_top_z
+        from vla_skills.placement import PlacementCorrector
+        target = next(o for o in layout if o['label'] == task['target'])
+        corrector = PlacementCorrector(target['position'][:2], object_top_z(target))
+    done_steps = 0
     task_vec = (
         task_code(layout, task['object'], task['target'])
         if policy_uses_task_code(policy) else None)
@@ -634,6 +642,8 @@ def run_episode(
                 raw_action = policy.select_action(obs)
             action_t = postprocessor(raw_action)
             action = action_t.detach().to('cpu').numpy().reshape(-1).astype(np.float32)
+            if corrector is not None:
+                action = corrector.step(state, action)
             actions_log.append(action)
 
             arm_targets, finger_targets = action_to_joint_targets(
@@ -667,6 +677,10 @@ def run_episode(
                     break
             else:
                 hold_count = 0
+            if corrector is not None and corrector.done:
+                done_steps += 1
+                if done_steps >= POLICY_HZ:  # released and retreated: the skill is over
+                    break
 
         sim_time = (sim.step_count - start_step_count) / PHYSICS_HZ
         gt = sim.evaluate(task['object'], task['target'])
@@ -691,6 +705,8 @@ def run_episode(
         'wall_time': float(wall_s),
         'policy_steps': int(len(actions_log)),
         'early_stop': bool(early_stop),
+        'place_correction_m': corrector.correction if corrector else None,
+        'place_phase': corrector.phase if corrector else None,
         'min_ee_object_dist': min_ee_obj,
         'min_ee_object_xy': min_ee_obj_xy,
         'max_object_lift': max_obj_lift,
@@ -810,6 +826,11 @@ def main(argv: list[str] | None = None) -> int:
         help='How the checkpoint was trained (chunk = train_smolvla.py --chunk-relative).',
     )
     parser.add_argument(
+        '--place-correction',
+        action='store_true',
+        help='Centre the held object over the target before release (vla_skills.placement, #26).',
+    )
+    parser.add_argument(
         '--rename-map',
         default=None,
         help='Optional JSON dict overriding preprocessor rename_map.',
@@ -859,6 +880,7 @@ def main(argv: list[str] | None = None) -> int:
                 video_path=video_path,
                 layout_mode=args.layout,
                 action_mode=args.action_mode,
+                place_correction=args.place_correction,
             )
             episodes.append(ep)
             print(
