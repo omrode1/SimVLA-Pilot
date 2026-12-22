@@ -69,6 +69,11 @@ def test_instruction_templates_and_task_sampling():
     assert 0.50 <= ratio <= 0.70
     assert len(seen_instructions) >= 12
 
+    stacks = sum(
+        gd.sample_task(seed, platform_prob=0.3)[1] != gd.PLATFORM_TARGET
+        for seed in range(1000, 1000 + n_samples))
+    assert 0.60 <= stacks / n_samples <= 0.80
+
 
 def test_raw_episode_schema_validation():
     """Verify schema validation accepts valid arrays and rejects bad shapes/dtypes."""

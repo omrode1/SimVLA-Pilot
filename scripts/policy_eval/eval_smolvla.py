@@ -289,6 +289,7 @@ class PolicyEvalSim:
     def __init__(self, layout: list[dict]):
         import pybullet as p
         import pybullet_data
+        from vla_simulation.gripper import couple_panda_fingers
         from vla_simulation.scene import spawn_scene
 
         self._p = p
@@ -320,6 +321,13 @@ class PolicyEvalSim:
                     spinningFriction=0.1,
                     physicsClientId=self.client_id,
                 )
+
+        # Same coupling as the ROS sim and the demo harness (#19).
+        couple_panda_fingers(
+            self.robot_id,
+            self.movable_joints[NUM_ARM_JOINTS:NUM_ARM_JOINTS + 2],
+            client_id=self.client_id,
+        )
 
         self.body_ids = spawn_scene(layout, client_id=self.client_id)
         self.step_count = 0

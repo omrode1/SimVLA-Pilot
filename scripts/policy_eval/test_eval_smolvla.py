@@ -170,6 +170,31 @@ def test_policy_eval_sim_matches_shared_policy_cameras() -> None:
         sim.close()
 
 
+def test_policy_eval_sim_couples_fingers() -> None:
+    """Pushing one finger moves the other: the eval sim has the #19 finger coupling."""
+    from vla_simulation.scene import random_layout
+
+    sim = ev.PolicyEvalSim(random_layout(7))
+    try:
+        sim.settle(0.5)
+        left, right = sim.movable_joints[ev.NUM_ARM_JOINTS:ev.NUM_ARM_JOINTS + 2]
+        p = sim._p
+        # Drive only the left finger shut; the right one has no motor force of its own.
+        p.setJointMotorControl2(
+            sim.robot_id, right, p.VELOCITY_CONTROL, force=0, physicsClientId=sim.client_id)
+        p.setJointMotorControl2(
+            sim.robot_id, left, p.POSITION_CONTROL, targetPosition=0.0, force=ev.FINGER_FORCE,
+            physicsClientId=sim.client_id)
+        sim.step_physics(240)
+        q_left, q_right = (
+            p.getJointState(sim.robot_id, j, physicsClientId=sim.client_id)[0]
+            for j in (left, right))
+        assert q_left < 0.01
+        assert abs(q_left - q_right) < 0.002
+    finally:
+        sim.close()
+
+
 def test_summarize_results() -> None:
     """Summary aggregates overall and per-task-type metrics accurately."""
     eps = [
@@ -197,6 +222,7 @@ def main() -> int:
         test_policy_uses_task_code,
         test_sim_cameras_and_evaluate_placement,
         test_policy_eval_sim_matches_shared_policy_cameras,
+        test_policy_eval_sim_couples_fingers,
         test_summarize_results,
     ]
     for fn in tests:
