@@ -113,19 +113,22 @@ def test_select_step_skill(skill, target, expected):
 
 
 def test_build_act_goal_schema():
-    goal = build_act_goal(7, 'red_cube', 'blue_platform', [0.41, -0.12], [0.52, 0.21])
+    goal = build_act_goal(7, 'red_cube', 'blue_platform', [0.41, -0.12], [0.52, 0.21], 0.04)
     assert goal == {
         'id': 7,
         'object': 'red_cube',
         'target': 'blue_platform',
         'object_xy': [0.41, -0.12],
         'target_xy': [0.52, 0.21],
+        'target_top_z': 0.04,
+        'object_bottom_z': 0.0,
         'max_seconds': ACT_MAX_SECONDS,
     }
     assert isinstance(goal['id'], int)
     assert isinstance(goal['max_seconds'], float)
-    custom = build_act_goal(2, 'a', 'b', (0, 1), (2, 3), max_seconds=25)
+    custom = build_act_goal(2, 'a', 'b', (0, 1), (2, 3), 0.05, 0.05, max_seconds=25)
     assert custom['max_seconds'] == 25.0
+    assert custom['target_top_z'] == custom['object_bottom_z'] == 0.05
     assert custom['object_xy'] == [0.0, 1.0]
     assert custom['target_xy'] == [2.0, 3.0]
 
@@ -197,6 +200,8 @@ def test_act_dispatches_goal_with_choose_place_xy_and_silent_joints(node):
         'target': 'blue_platform',
         'object_xy': [0.45, -0.15],
         'target_xy': expected_place,
+        'target_top_z': 0.04,
+        'object_bottom_z': pytest.approx(0.0, abs=1e-9),
         'max_seconds': ACT_MAX_SECONDS,
     }
     assert node.prev_cmd is None

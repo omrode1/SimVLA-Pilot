@@ -78,11 +78,11 @@ def format_instruction(obj_label: str, tgt_label: str, rng: np.random.Generator)
     return template.format(obj=OBJECT_NAMES[obj_label], tgt=OBJECT_NAMES[tgt_label])
 
 
-def sample_task(seed: int) -> tuple[str, str, str]:
+def sample_task(seed: int, platform_prob: float = PLATFORM_PROB) -> tuple[str, str, str]:
     """Sample (object, target, instruction) deterministically for a given episode seed."""
     rng = np.random.default_rng(seed + 1_000_000)
     obj = PICKABLE_OBJECTS[int(rng.integers(0, len(PICKABLE_OBJECTS)))]
-    if float(rng.random()) < PLATFORM_PROB:
+    if float(rng.random()) < platform_prob:
         tgt = PLATFORM_TARGET
     else:
         candidates = [c for c in STACKABLE_TARGETS if c != obj]
@@ -253,6 +253,7 @@ def generate_episodes(
     seeds: list[int],
     out_dir: str,
     max_episodes: int | None = None,
+    platform_prob: float = PLATFORM_PROB,
 ) -> dict:
     """Generate scripted-expert demonstrations for the given seeds into out_dir."""
     _add_repo_paths()
@@ -274,7 +275,7 @@ def generate_episodes(
 
     try:
         for idx, seed in enumerate(seeds, start=1):
-            obj, tgt, instruction = sample_task(seed)
+            obj, tgt, instruction = sample_task(seed, platform_prob)
             layout = random_layout(seed)
             ep_t0 = time.monotonic()
             session = _create_recording_session(layout)
@@ -368,9 +369,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help='Optional maximum number of episodes to attempt.',
     )
+    parser.add_argument(
+        '--platform-prob',
+        type=float,
+        default=PLATFORM_PROB,
+        help=f'Share of platform tasks; the rest are stacks (default: {PLATFORM_PROB}).',
+    )
     args = parser.parse_args(argv)
+    if not 0.0 <= args.platform_prob <= 1.0:
+        parser.error('--platform-prob must be between 0 and 1')
     seeds = parse_seeds(args.seeds)
-    generate_episodes(seeds, args.out, max_episodes=args.max_episodes)
+    generate_episodes(
+        seeds, args.out, max_episodes=args.max_episodes, platform_prob=args.platform_prob)
     return 0
 
 

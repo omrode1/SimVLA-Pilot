@@ -120,6 +120,15 @@ def _validate_xy(value: Any, name: str) -> list[float]:
     return coords
 
 
+def _validate_height(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f'{name} must be numeric')
+    height = float(value)
+    if not math.isfinite(height):
+        raise ValueError(f'{name} must be finite')
+    return height
+
+
 def _parse_goal_id(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError('goal id must be an integer')
@@ -140,6 +149,8 @@ def parse_goal(raw_json: str) -> dict[str, Any]:
         raise ValueError('target must be a non-empty string')
     object_xy = _validate_xy(data['object_xy'], 'object_xy')
     target_xy = _validate_xy(data['target_xy'], 'target_xy')
+    target_top_z = _validate_height(data['target_top_z'], 'target_top_z')
+    object_bottom_z = _validate_height(data.get('object_bottom_z', 0.0), 'object_bottom_z')
     raw_max_seconds = data['max_seconds']
     if isinstance(raw_max_seconds, bool) or not isinstance(raw_max_seconds, (int, float)):
         raise ValueError('max_seconds must be numeric')
@@ -152,6 +163,8 @@ def parse_goal(raw_json: str) -> dict[str, Any]:
         'target': tgt_label,
         'object_xy': object_xy,
         'target_xy': target_xy,
+        'target_top_z': target_top_z,
+        'object_bottom_z': object_bottom_z,
         'max_seconds': max_seconds,
     }
 

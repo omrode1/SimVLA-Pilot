@@ -16,6 +16,7 @@ from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float64MultiArray, String
 
+from vla_simulation.gripper import couple_panda_fingers
 from vla_simulation.policy_cameras import render_policy_cameras
 from vla_simulation.scene import (
     DEFAULT_LAYOUT,
@@ -53,38 +54,7 @@ MOTOR_VELOCITY_GAIN = 1.2
 FINGER_FORCE = 40.0
 FINGER_POSITION_GAIN = 0.3
 FINGER_VELOCITY_GAIN = 1.0
-# Mechanical rack-and-pinion coupling of the Panda fingers (PyBullet ignores URDF <mimic>).
-FINGER_GEAR_RATIO = -1.0
-FINGER_GEAR_ERP = 0.2
-FINGER_GEAR_MAX_FORCE = 100.0
 NUM_ARM_JOINTS = 7
-
-
-def couple_panda_fingers(
-    robot_id: int,
-    finger_joints: list[int] | tuple[int, ...],
-    client_id: int = 0,
-) -> int:
-    """Couple the two Panda prismatic fingers so they move symmetrically (q1 == q2)."""
-    constraint_id = p.createConstraint(
-        robot_id,
-        finger_joints[0],
-        robot_id,
-        finger_joints[1],
-        jointType=p.JOINT_GEAR,
-        jointAxis=[0, 1, 0],
-        parentFramePosition=[0, 0, 0],
-        childFramePosition=[0, 0, 0],
-        physicsClientId=client_id,
-    )
-    p.changeConstraint(
-        constraint_id,
-        gearRatio=FINGER_GEAR_RATIO,
-        erp=FINGER_GEAR_ERP,
-        maxForce=FINGER_GEAR_MAX_FORCE,
-        physicsClientId=client_id,
-    )
-    return constraint_id
 
 
 class VLASimulationNode(Node):
@@ -123,6 +93,8 @@ class VLASimulationNode(Node):
             if info[2] != p.JOINT_FIXED:
                 self.movable_joints.append(i)
             if b'finger' in info[1]:
+                # Start open like the demos: ACT reads a closed gripper as 'already holding' (#26).
+                p.resetJointState(self.robot_id, i, info[9])
                 p.changeDynamics(self.robot_id, i, lateralFriction=2.0, spinningFriction=0.1)
         if len(self.movable_joints) >= NUM_ARM_JOINTS + 2:
             self.finger_gear_id = couple_panda_fingers(
@@ -350,11 +322,13 @@ class VLASimulationNode(Node):
     def _handle_get_poses(self):
         poses = {}
         for label, body_id in self.scene_bodies.items():
-            pos, _ = p.getBasePositionAndOrientation(body_id, physicsClientId=self.physics_client)
+            pos, orn = p.getBasePositionAndOrientation(
+                body_id, physicsClientId=self.physics_client)
             half_h = object_half_height(self.scene_objects[label])
             poses[label] = {
                 'position': [float(v) for v in pos],
                 'top_z': float(pos[2] + half_h),
+                'orientation': [float(v) for v in orn],
             }
         self.poses_pub.publish(String(data=json.dumps(poses)))
 

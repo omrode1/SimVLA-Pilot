@@ -542,14 +542,16 @@ def select_step_skill(skill, target):
 
 
 def build_act_goal(goal_id, obj_label, tgt_label, object_xy, target_xy,
-                   max_seconds=ACT_MAX_SECONDS):
-    """Build the /skill/act/goal payload dict for one ACT skill step."""
+                   target_top_z, object_bottom_z=0.0, max_seconds=ACT_MAX_SECONDS):
+    """Build the /skill/act/goal payload dict for one ACT skill step (heights: #26)."""
     return {
         'id': int(goal_id),
         'object': str(obj_label),
         'target': str(tgt_label),
         'object_xy': [float(object_xy[0]), float(object_xy[1])],
         'target_xy': [float(target_xy[0]), float(target_xy[1])],
+        'target_top_z': float(target_top_z),
+        'object_bottom_z': float(object_bottom_z),
         'max_seconds': float(max_seconds),
     }
 
@@ -873,6 +875,8 @@ class PlannerNode(Node):
             self.current_task['target'],
             self.object_pos[:2],
             self.place_xy,
+            self.target_pos[2],
+            object_bottom_z=max(0.0, self.object_pos[2] + GRASP_DEPTH - self.object_height),
             max_seconds=ACT_MAX_SECONDS,
         )
         self.prev_cmd = None

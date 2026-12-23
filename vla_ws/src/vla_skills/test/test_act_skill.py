@@ -143,6 +143,7 @@ def test_goal_cancel_and_result_json() -> None:
         'target': 'blue_platform',
         'object_xy': [0.4, -0.1],
         'target_xy': [0.5, 0.2],
+        'target_top_z': 0.04,
         'max_seconds': 25.0,
     })
     parsed = act_skill.parse_goal(goal_json)
@@ -152,6 +153,9 @@ def test_goal_cancel_and_result_json() -> None:
     assert parsed['object_xy'] == [0.4, -0.1]
     assert parsed['target_xy'] == [0.5, 0.2]
     assert parsed['max_seconds'] == 25.0
+    assert parsed['target_top_z'] == 0.04 and parsed['object_bottom_z'] == 0.0
+    with pytest.raises(ValueError):
+        act_skill.parse_goal(goal_json.replace('0.04', 'NaN'))
 
     with pytest.raises(ValueError):
         act_skill.parse_goal(json.dumps({
@@ -160,6 +164,7 @@ def test_goal_cancel_and_result_json() -> None:
             'target': 'blue_platform',
             'object_xy': [0.4, -0.1],
             'target_xy': [0.5, 0.2],
+            'target_top_z': 0.04,
             'max_seconds': 25.0,
         }))
 

@@ -26,12 +26,15 @@ from vla_skills.act_skill import (
     NUM_ARM_JOINTS,
     parse_cancel,
     parse_goal,
+    PROPRIO_DIM,
     ReleaseDetector,
     RESULT_CANCELLED,
     RESULT_ERROR,
+    RESULT_RELEASED,
     select_policy_action,
     warmup_policy,
 )
+from vla_skills.placement import PlacementCorrector
 
 JOINT_STATES_TOPIC = '/joint_states'
 JOINT_COMMANDS_TOPIC = '/joint_commands'
@@ -81,6 +84,7 @@ class ActSkillNode(Node):
         self._last_processed_stamp_ns: int | None = None
         self._active_goal: dict[str, Any] | None = None
         self._detector: ReleaseDetector | None = None
+        self._corrector: PlacementCorrector | None = None
 
         self.joint_cmd_pub = self.create_publisher(
             Float64MultiArray, JOINT_COMMANDS_TOPIC, QOS_DEPTH
@@ -115,6 +119,7 @@ class ActSkillNode(Node):
             return
         self._active_goal = None
         self._detector = None
+        self._corrector = None
         self._pending_front.clear()
         self._pending_wrist.clear()
         self._publish_result(goal['id'], result, message, goal['policy_steps'])
@@ -156,6 +161,8 @@ class ActSkillNode(Node):
         parsed['policy_steps'] = 0
         self._active_goal = parsed
         self._detector = ReleaseDetector(max_seconds=parsed['max_seconds'])
+        self._corrector = PlacementCorrector(
+            parsed['target_xy'], parsed['target_top_z'], parsed['object_bottom_z'])
         self.get_logger().info(
             f"Goal {parsed['id']} start: {parsed['object']} {parsed['object_xy']} -> "
             f"{parsed['target']} {parsed['target_xy']}, max_seconds={parsed['max_seconds']:.2f}"
@@ -212,6 +219,7 @@ class ActSkillNode(Node):
 
         goal = self._active_goal
         detector = self._detector
+        corrector = self._corrector
         now_ns = self._now_ns()
         if goal['start_sim_ns'] is None:
             goal['start_sim_ns'] = now_ns if now_ns > 0 else stamp
@@ -230,6 +238,12 @@ class ActSkillNode(Node):
                 state,
                 task='',
             )
+            following = not corrector.active
+            action = corrector.step(state[:PROPRIO_DIM], action)
+            if following and corrector.active:
+                self.get_logger().info(
+                    f"Goal {goal['id']}: centring before release, "
+                    f'{corrector.correction * 100:.1f} cm off')
             command = action_to_joint_command(action)
         except Exception as exc:  # noqa: BLE001
             self._finish_active_goal(RESULT_ERROR, f'policy step failed: {exc}')
@@ -244,6 +258,10 @@ class ActSkillNode(Node):
             measured_width=measured_width,
             elapsed_seconds=elapsed_s,
         )
+        if corrector.done:
+            outcome = RESULT_RELEASED
+        elif corrector.active and outcome == RESULT_RELEASED:
+            outcome = None  # let the scripted retreat finish
         if outcome is not None:
             self._finish_active_goal(outcome, outcome)
 
