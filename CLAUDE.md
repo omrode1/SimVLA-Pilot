@@ -285,10 +285,15 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   picks up and carries; the final placement is scripted.
 - **The sim launches with open fingers (#26)**: they started closed, and ACT read that as "already holding"
   and skipped the pick on the first goal after a launch (2 of 3 launches).
+- **Scripted retry after a failed ACT step (#28)**: when the verifier fails a step ACT attempted, the next
+  attempt at the same object -> target uses the scripted skill, until it succeeds or a different step
+  arrives (`PlannerNode.act_failed_step`). It covers `released` too, not only timeouts: ACT is
+  deterministic, and with an unchanged scene it repeated the same miss up to 6 times. ACT is tried first on
+  every new step. `ACT_MAX_SECONDS` is 20 (was 40): 66 verified ROS successes took at most ~11 s.
 
 ## Status (update with every PR)
 
-As of 2026-12-22 (#26 PR: ACT centring before release; #24 PR: ACT in ROS; #22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+As of 2026-12-23 (#28 PR: scripted retry after a failed ACT step; #26 PR: ACT centring before release; #24 PR: ACT in ROS; #22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
 - #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
   ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
@@ -301,11 +306,15 @@ As of 2026-12-22 (#26 PR: ACT centring before release; #24 PR: ACT in ROS; #22 P
   26/26 (2 runs; table cases 5/5). Replan prompts carry no `On:` line: with it the 3B model dropped the
   last step of the tower replan (6/7). ROS demo E2E: red -> platform, cyan -> red, orange -> cyan, then
   "unstack orange cyan and red off the blue platform" -> done, all three on the table (ground truth), 80 s.
+- #28 scripted retry: typed two-step requests through the VLM in ROS (layouts 4-9 x 2 requests, ground
+  truth): **12/12** (0/2 in #26; 8/12 when only timeouts triggered it), 0 false "done", 82-135 s each;
+  single-step 4/4. **ACT itself failed all 12 second steps** (8 timeouts, 4 closed on nothing); the
+  scripted skill did them.
 - #26 ACT + scripted centring, same checkpoint (`train_act_xy` 30k), coupled eval sim: **stack 34/40** (was
   24/40) on layouts 0-19, **36/40** (was 26/40) on fresh layouts 20-39, platform 59/60 (unchanged). ROS,
   layouts 0-9, ground truth incl. tilt: **47/50** (platform 29/30, stack 18/20), 0 false successes, 0 false
   failures; 45/50 before the open-finger fix. Typed requests through the VLM: single-step 4/4, **two-step
-  0/2**: the first step works, then ACT times out without picking (known issue 9).
+  0/2**: the first step works, then ACT times out without picking (fixed by #28).
   Retraining tried without gain (30k steps each, stack on 0-19): 599 new coupled demos, 416 stacks, 0.14 cm
   median error: 15/40; the same demos plus gripper-relative object/target offsets in the state: 22/40.
   Replanning every 10 or 25 steps instead of 50: 23/40 and 21/40 vs 25/40 (old uncoupled eval sim). Runs
@@ -350,7 +359,7 @@ As of 2026-12-22 (#26 PR: ACT centring before release; #24 PR: ACT in ROS; #22 P
   whole run takes 75 s (161 s on CPU): first plan with image 16.6 s, replan 2.8 s (was ~53 s).
 - Ollama runs on the GPU (#7, official installer v0.40.24): peak VRAM 4.2 / 6 GB with the full stack.
 - VLM eval: plan 14/14, replan 7/7, median 0.7 s per call on GPU (3.3 s / 7.4 s on CPU).
-- Tests: 353 unit/lint tests pass (vla_brain 233, vla_perception 51, vla_simulation 51, vla_skills 18).
+- Tests: 359 unit/lint tests pass (vla_brain 239, vla_perception 51, vla_simulation 51, vla_skills 18).
 
 ## Known issues / next steps (in priority order)
 
@@ -371,10 +380,10 @@ As of 2026-12-22 (#26 PR: ACT centring before release; #24 PR: ACT in ROS; #22 P
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
-9. Learned skill: ACT with centring (#26) does 47/50 single steps in ROS, but **fails the second step of a
-   multi-step command**: with an object already on the platform it never picks the next one (0/2, timeouts).
-   No demo contains such a scene. Next: demos with objects already on the platform / stacked, or fall back
-   to the scripted skill when ACT times out. Remaining single-step misses: in the three traced, the cube was
+9. Learned skill: ACT with centring (#26) does 47/50 single steps in ROS, but **cannot pick once an object is
+   already on the platform** (0/12): the scripted retry (#28) completes those steps, after a wasted ACT
+   attempt. No demo contains such a scene. Next: demos with objects already on the platform / stacked.
+   Remaining single-step misses: in the three traced, the cube was
    already tilted in the grip before centring. `table` steps stay scripted.
    SmolVLA skill (#12) does not grasp (2%). Tried without gain: unfrozen vision encoder, chunk-relative
    actions (per-frame deltas are invalid). Remaining candidates: DAgger-style relabelling with the
