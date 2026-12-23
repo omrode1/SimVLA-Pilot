@@ -82,7 +82,7 @@ STATES = {
 
 VALID_SKILLS = ('scripted', 'act')
 ACT_SKILL_STATE = 'ACT_SKILL'
-ACT_MAX_SECONDS = 40.0
+ACT_MAX_SECONDS = 20.0  # 66 ROS successes took <= 11 s, centring included (#28)
 ACT_RESULT_GRACE_SECONDS = 10.0
 ACT_GOAL_TOPIC = '/skill/act/goal'
 ACT_CANCEL_TOPIC = '/skill/act/cancel'
@@ -534,9 +534,9 @@ def check_placement(obj_pos, obj_top_z, target_pos, target_extent, object_height
     return result, reason, err
 
 
-def select_step_skill(skill, target):
-    """Return 'act' or 'scripted' for a step based on configured skill and target."""
-    if skill == 'act' and target != TABLE_TARGET:
+def select_step_skill(skill, target, act_failed=False):
+    """Return 'act' or 'scripted' for a step; scripted if ACT just failed it (#28)."""
+    if skill == 'act' and target != TABLE_TARGET and not act_failed:
         return 'act'
     return 'scripted'
 
@@ -605,6 +605,7 @@ class PlannerNode(Node):
         self.state_start = self.now()
         self.current_task = None
         self.step_skill = None
+        self.act_failed_step = None  # (object, target) of the last failed ACT step (#28)
         self.next_act_goal_id = 1
         self.active_act_goal_id = None
         self.object_pos = None   # grasp target [x, y, z]
@@ -688,8 +689,13 @@ class PlannerNode(Node):
         if placement_error_m is not None:
             message = f'{message} [placement error {placement_error_m * 100:.1f} cm]'
         if result == 'success':
+            self.act_failed_step = None
             self.get_logger().info(message)
         else:
+            # ACT is deterministic: in an unchanged scene it repeats the same failure (#28).
+            # Only judged attempts count; failing to locate the object says nothing about ACT.
+            if self.step_skill == 'act' and self.state == 'VERIFYING' and self.current_task:
+                self.act_failed_step = (self.current_task['object'], self.current_task['target'])
             self.get_logger().warn(message)
         self.state = 'IDLE'
         self.publish_status(result, reason, placement_error_m, reason_code)
@@ -715,7 +721,14 @@ class PlannerNode(Node):
             self.get_logger().warn(f'Busy ({self.state}); ignoring new task.')
             return
         self.current_task = task
-        self.step_skill = select_step_skill(self.skill, task.get('target'))
+        step = (task.get('object'), task.get('target'))
+        if self.act_failed_step != step:
+            self.act_failed_step = None  # a different step: ACT is the first choice again
+        self.step_skill = select_step_skill(
+            self.skill, task.get('target'), act_failed=self.act_failed_step is not None)
+        if self.act_failed_step is not None:
+            self.get_logger().warn(
+                f'ACT failed {step[0]} -> {step[1]}; retrying with the scripted skill.')
         self.active_act_goal_id = None
         self.object_pos = None
         self.target_pos = None

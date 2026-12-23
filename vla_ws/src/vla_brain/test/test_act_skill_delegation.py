@@ -57,6 +57,7 @@ def node(planner, monkeypatch):
     monkeypatch.setattr(planner, 'act_cancel_pub', FakePub())
     planner.skill = 'act'
     planner.step_skill = None
+    planner.act_failed_step = None
     planner.next_act_goal_id = 1
     planner.active_act_goal_id = None
     planner.state = 'IDLE'
@@ -84,6 +85,7 @@ def node(planner, monkeypatch):
     planner.skill = 'scripted'
     planner.step_skill = None
     planner.active_act_goal_id = None
+    planner.act_failed_step = None
 
 
 def _send_task(node, task):
@@ -351,3 +353,68 @@ def test_act_goal_ids_increment_across_steps(node):
         assert _json_msgs(node.act_goal_pub)[-1]['id'] == expected_id
         _send_result(node, {'id': expected_id, 'result': 'released'})
         node.finish('success', 'done')
+
+
+# --------------------------------------------------- scripted fallback (#28)
+
+STACK_DETS = {
+    'green_cube': _det3d(0.45, -0.15, 0.05),
+    'red_cube': _det3d(0.50, 0.10, 0.05),
+}
+
+
+def _run_act_step(node, outcome):
+    """Run STACK_TASK with ACT ending in outcome, green cube left where it was."""
+    _send_task(node, STACK_TASK)
+    _send_dets(node, STACK_DETS)
+    assert node.state == ACT_SKILL_STATE
+    goal_id = _json_msgs(node.act_goal_pub)[-1]['id']
+    if outcome == 'deadline':
+        node.state_start = time.time() - (ACT_MAX_SECONDS + ACT_RESULT_GRACE_SECONDS + 0.5)
+        node.control_loop()
+    else:
+        _send_result(node, {'id': goal_id, 'result': outcome, 'policy_steps': 400})
+    assert node.state == 'HOME'
+    node.set_state('VERIFYING')
+
+
+@pytest.mark.parametrize('outcome', ['released', 'timeout', 'error', 'deadline'])
+def test_retry_is_scripted_after_act_fails(node, outcome):
+    _run_act_step(node, outcome)
+    _send_dets(node, STACK_DETS)
+    final = _json_msgs(node.status_pub)[-1]
+    assert (final['result'], final['skill']) == ('failure', 'act')
+
+    n_goals = len(node.act_goal_pub.msgs)
+    for _ in range(2):  # stays scripted until the step succeeds
+        _send_task(node, STACK_TASK)
+        _send_dets(node, STACK_DETS)
+        assert node.state == 'MOVING_TO_PICK'
+        assert _json_msgs(node.status_pub)[-1]['skill'] == 'scripted'
+        node.finish('failure', 'scripted miss', reason_code='grasp_empty')
+    assert len(node.act_goal_pub.msgs) == n_goals
+
+
+def test_failing_to_locate_does_not_count_against_act(node):
+    _send_task(node, STACK_TASK)
+    node.finish('failure', 'not visible', reason_code='not_found')
+    _send_task(node, STACK_TASK)
+    assert node.step_skill == 'act'
+
+
+def test_act_is_first_choice_again_after_success_or_another_step(node):
+    # Timed out, but the verifier finds the cube in place: the step succeeded.
+    _run_act_step(node, 'timeout')
+    _send_dets(node, {'green_cube': _det3d(0.50, 0.10, 0.10)})
+    assert _json_msgs(node.status_pub)[-1]['result'] == 'success'
+    _send_task(node, STACK_TASK)
+    assert node.step_skill == 'act'
+    node.finish('failure', 'reset', reason_code='unknown')
+
+    _run_act_step(node, 'timeout')
+    _send_dets(node, STACK_DETS)
+    _send_task(node, PLATFORM_TASK)
+    assert node.step_skill == 'act'
+    node.finish('failure', 'reset', reason_code='unknown')
+    _send_task(node, STACK_TASK)
+    assert node.step_skill == 'act'
