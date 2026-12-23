@@ -22,6 +22,7 @@ PICKABLE_OBJECTS = ('red_cube', 'green_cube', 'yellow_cylinder')
 STACKABLE_TARGETS = ('red_cube', 'green_cube')
 PLATFORM_TARGET = 'blue_platform'
 PLATFORM_PROB = 0.6
+MAX_NEIGHBOUR_DRIFT = 0.01  # m; an episode that moves another object further is dropped
 
 OBJECT_NAMES = {
     'red_cube': 'red cube',
@@ -215,7 +216,22 @@ def _create_recording_session(layout: list[dict]):
             }
             return step_info, arrays
 
+        def body_positions(self) -> dict[str, np.ndarray]:
+            """Return {label: xyz} of every scene object."""
+            return {
+                label: np.asarray(p.getBasePositionAndOrientation(
+                    body, physicsClientId=self.sim_client)[0])
+                for label, body in self.body_ids.items()
+            }
+
     return RecordingSimSession(layout)
+
+
+def max_neighbour_drift(before: dict, after: dict, moved_label: str) -> float:
+    """Return how far (m) any object other than moved_label moved between two pose dicts."""
+    return max(
+        float(np.linalg.norm(after[label] - before[label]))
+        for label in before if label != moved_label)
 
 
 def _failure_reason(step_info: dict) -> str:
@@ -254,10 +270,12 @@ def generate_episodes(
     out_dir: str,
     max_episodes: int | None = None,
     platform_prob: float = PLATFORM_PROB,
+    scene: str = 'floor',
 ) -> dict:
     """Generate scripted-expert demonstrations for the given seeds into out_dir."""
     _add_repo_paths()
     import rclpy
+    from occupied_scenes import occupied_scene
     from vla_simulation.scene import random_layout
 
     os.makedirs(out_dir, exist_ok=True)
@@ -275,13 +293,21 @@ def generate_episodes(
 
     try:
         for idx, seed in enumerate(seeds, start=1):
-            obj, tgt, instruction = sample_task(seed, platform_prob)
-            layout = random_layout(seed)
+            if scene == 'occupied':
+                layout, obj, tgt, kind = occupied_scene(seed)
+                instruction = format_instruction(obj, tgt, np.random.default_rng(seed + 1_000_000))
+            else:
+                obj, tgt, instruction = sample_task(seed, platform_prob)
+                layout, kind = random_layout(seed), 'floor'
             ep_t0 = time.monotonic()
             session = _create_recording_session(layout)
             try:
                 session.settle()
+                before = session.body_positions()
                 step_info, arrays = session.run_recorded_step(obj, tgt)
+                drift = max_neighbour_drift(before, session.body_positions(), obj)
+                object_xy = [float(v) for v in before[obj][:2]]
+                place_xy = [float(v) for v in session.node.place_xy or before[tgt][:2]]
             finally:
                 session.close()
             ep_wall = time.monotonic() - ep_t0
@@ -289,9 +315,10 @@ def generate_episodes(
             planner_ok = step_info['planner_result'] == 'success'
             gt_ok = step_info['gt_success']
             n_frames = int(arrays['front'].shape[0])
-            pair_key = f'{obj}->{tgt}'
+            pair_key = f'{obj}->{tgt}' if scene == 'floor' else f'{kind}: {obj}->{tgt}'
+            disturbed = scene == 'occupied' and drift > MAX_NEIGHBOUR_DRIFT
 
-            if planner_ok and gt_ok and n_frames > 0:
+            if planner_ok and gt_ok and n_frames > 0 and not disturbed:
                 validate_episode_arrays(
                     arrays['front'], arrays['wrist'], arrays['state'], arrays['action'])
                 ep_stem = os.path.join(out_dir, f'ep_{kept:05d}')
@@ -309,8 +336,14 @@ def generate_episodes(
                     'target': tgt,
                     'sim_duration': float(step_info['sim_time']),
                     'num_frames': n_frames,
+                    'scene': kind,
+                    'neighbour_drift_m': drift,
                     'gt_details': step_info['gt_details'],
                 }
+                if scene == 'occupied':
+                    # The planner avoids what already stands on the platform, so the place point
+                    # is not the target's centre; to_lerobot.py puts these in the task code.
+                    meta['object_xy'], meta['place_xy'] = object_xy, place_xy
                 with open(f'{ep_stem}.json', 'w', encoding='utf-8') as f:
                     json.dump(meta, f, indent=2)
                 kept += 1
@@ -319,7 +352,12 @@ def generate_episodes(
                 status = f'KEPT ep_{kept - 1:05d} frames={n_frames}'
             else:
                 failed += 1
-                reason = 'zero_frames' if n_frames == 0 else _failure_reason(step_info)
+                if n_frames == 0:
+                    reason = 'zero_frames'
+                elif planner_ok and gt_ok:
+                    reason = 'neighbour_disturbed'
+                else:
+                    reason = _failure_reason(step_info)
                 failure_reasons[reason] = failure_reasons.get(reason, 0) + 1
                 status = f'DROP ({reason})'
 
@@ -375,12 +413,20 @@ def main(argv: list[str] | None = None) -> int:
         default=PLATFORM_PROB,
         help=f'Share of platform tasks; the rest are stacks (default: {PLATFORM_PROB}).',
     )
+    parser.add_argument(
+        '--scene',
+        choices=('floor', 'occupied'),
+        default='floor',
+        help='occupied: start with objects already on the platform or stacked '
+             '(occupied_scenes.py; ignores --platform-prob).',
+    )
     args = parser.parse_args(argv)
     if not 0.0 <= args.platform_prob <= 1.0:
         parser.error('--platform-prob must be between 0 and 1')
     seeds = parse_seeds(args.seeds)
     generate_episodes(
-        seeds, args.out, max_episodes=args.max_episodes, platform_prob=args.platform_prob)
+        seeds, args.out, max_episodes=args.max_episodes, platform_prob=args.platform_prob,
+        scene=args.scene)
     return 0
 
 

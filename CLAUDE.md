@@ -62,6 +62,7 @@ vla_ws/src/
   vla_perception/  perception_node.py   YOLOv8 + colour blobs -> 3D top-surface positions (detect_objects)
                    camera_model.py      the one camera model (matrices, intrinsics, back-projection)
   vla_brain/       vlm_planner.py       ROS-free VLM planning + replanning logic (schema, prompts, validation)
+                   place_spot.py        ROS-free choose_place_xy: free spot on a large target (#30)
                    plan_executor.py     ROS-free step bookkeeping: send/retry/replan/done/failed, bounded
                    vlm_planner_node.py  default planner: command -> plan -> runs steps, retries/replans on failure
                    llm_node.py          keyword parser (planner:=keyword; also the VLM fallback)
@@ -131,7 +132,7 @@ ros2 launch vla_simulation vla_system.launch.py use_gui:=False            # VLM 
 ros2 launch vla_simulation vla_system.launch.py planner:=keyword          # no VLM
 ros2 launch vla_simulation vla_system.launch.py demo:=True    # + web demo at http://127.0.0.1:8080
 ros2 launch vla_simulation vla_system.launch.py skill:=act \
-  checkpoint:=<act run>/checkpoints/030000/pretrained_model   # learned skill for non-table steps (#24)
+  checkpoint:=<act run>/checkpoints/045000/pretrained_model   # learned skill for non-table steps (#24)
 # The ACT node runs with <repo>/venv-lerobot/bin/python (found from the launch file's location; set
 # VLA_REPO=<repo> if that fails). The owner's ~/.bashrc sets ROS_DOMAIN_ID=42: give test stacks their
 # own ROS_DOMAIN_ID so they never drive a running demo.
@@ -163,6 +164,8 @@ plain retry and the VLM path is never exercised (that is how the VLM false-"done
 Demonstrations (#11; training seeds start at 1000, layouts 0-19 stay for evaluation):
 ```bash
 python scripts/datagen/generate_demos.py --seeds 1000-1119 --out data/raw/w0   # one worker; run several
+python scripts/datagen/generate_demos.py --scene occupied --seeds 3000-3049 --out <raw>/w0   # objects
+#   already on the platform / stacked (#30, scripts/datagen/occupied_scenes.py)
 venv-lerobot/bin/python scripts/datagen/to_lerobot.py --raw data/raw --root <dataset dir> --overwrite
 # --task-code appends [object x, y, target x, y] (metres, from random_layout(seed)) to observation.state
 # (8 -> 12-D) for policies without language input (ACT); scripts/datagen/task_code.py
@@ -177,6 +180,7 @@ venv-lerobot/bin/lerobot-train --policy.type=act --policy.chunk_size=50 --policy
   --policy.push_to_hub=false --trackio.enable=false
 venv-lerobot/bin/python scripts/policy_eval/eval_smolvla.py --checkpoint <run dir>/checkpoints/030000/pretrained_model \
   --seeds 0-9 --tasks all --device cuda --out <out>/results.json      # ~12 s/episode
+# --layout occupied: scenes with objects already on the platform or stacked (#30), one task per seed.
 # --place-correction adds the scripted centring the ROS skill always uses (#26). Split the seeds over
 # 5-6 parallel processes: 100 episodes take ~4 min.
 ```
@@ -291,9 +295,13 @@ Code style: ament flake8 (single quotes, google import order, max line 99) and p
   deterministic, and with an unchanged scene it repeated the same miss up to 6 times. ACT is tried first on
   every new step. `ACT_MAX_SECONDS` is 20 (was 40): 66 verified ROS successes took at most ~11 s.
 
+- **Task code uses the real place point (#30)**: with an occupied platform the planner releases at a free
+  spot, not the platform centre. Occupied demos record `object_xy`/`place_xy` and `to_lerobot.py` puts
+  them in the task code; the evaluator computes the same point with `place_spot.choose_place_xy`.
+
 ## Status (update with every PR)
 
-As of 2026-12-23 (#28 PR: scripted retry after a failed ACT step; #26 PR: ACT centring before release; #24 PR: ACT in ROS; #22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
+As of 2026-12-23 (#30 PR: ACT trained on occupied scenes; #28 PR: scripted retry after a failed ACT step; #26 PR: ACT centring before release; #24 PR: ACT in ROS; #22 PR: ACT skill; #19 PR: coupled fingers; #17 PR: unstack / table target; #12 PR: SmolVLA fine-tune + eval; #11 demo dataset; #9 oriented footprint and real heights; #7 GPU; #5 recovery):
 - #11 dataset: 596/600 episodes kept (99.3%), 50,547 frames, 156 MB LeRobot dataset; 5 workers,
   ~27 s wall per episode per worker, 55 min total; conversion 23 min (video encoding). Lives outside git
   (owner's laptop: `~/Om/simvla-data/simvla_pick_place`).
@@ -306,6 +314,16 @@ As of 2026-12-23 (#28 PR: scripted retry after a failed ACT step; #26 PR: ACT ce
   26/26 (2 runs; table cases 5/5). Replan prompts carry no `On:` line: with it the 3B model dropped the
   last step of the tower replan (6/7). ROS demo E2E: red -> platform, cyan -> red, orange -> cyan, then
   "unstack orange cyan and red off the blue platform" -> done, all three on the table (ground truth), 80 s.
+- #30 ACT retrained on occupied scenes: **use `train_act_occ` step 45k** (596 original + 391 new demos that
+  start with objects on the platform or stacked; 82k frames, 45k steps, 1.5 h). Eval sim with centring,
+  new vs `train_act_xy` 30k: occupied scenes 0-19 **18/20** vs 5/20, 20-39 **16/20** vs 4/20; normal stack
+  0-19 38/40 vs 34/40, 20-39 35/40 vs 36/40; normal platform 0-19 58/60 vs 59/60. ROS, layouts 0-9:
+  **49/50** by ground truth (platform 30/30, stack 19/20), 0 false successes, 2 false failures (stacks
+  2.0 and 2.3 cm off centre). Typed two-step requests 12/12, **ACT did all 12 second steps** (0/12
+  before), 66-79 s each; single-step 4/4 (2 floor stacks needed the scripted retry). Checkpoint chosen on
+  0-19, confirmed on 20-39. Earlier checkpoints are far worse (normal scenes 63/100 at 15k, 67/100 at
+  30k, 96/100 at 45k); longer training is untested. Outside git: `~/Om/simvla-data/{raw_occupied,
+  simvla_pick_place_xy_occ,train_act_occ,eval/act_occ_*,eval/act_xy_occupied}`.
 - #28 scripted retry: typed two-step requests through the VLM in ROS (layouts 4-9 x 2 requests, ground
   truth): **12/12** (0/2 in #26; 8/12 when only timeouts triggered it), 0 false "done", 82-135 s each;
   single-step 4/4. **ACT itself failed all 12 second steps** (8 timeouts, 4 closed on nothing); the
@@ -380,11 +398,11 @@ As of 2026-12-23 (#28 PR: scripted retry after a failed ACT step; #26 PR: ACT ce
    default mode works. agent-office clones fail with the snap `gh` (clone with system git instead).
 8. `gh pr merge` fails with the snap gh (cannot read /etc/gitconfig): merge with
    `gh api -X PUT repos/omrode1/SimVLA-Pilot/pulls/N/merge -f sha=<head sha> -f merge_method=merge`.
-9. Learned skill: ACT with centring (#26) does 47/50 single steps in ROS, but **cannot pick once an object is
-   already on the platform** (0/12): the scripted retry (#28) completes those steps, after a wasted ACT
-   attempt. No demo contains such a scene. Next: demos with objects already on the platform / stacked.
-   Remaining single-step misses: in the three traced, the cube was
-   already tilted in the grip before centring. `table` steps stay scripted.
+9. Learned skill: ACT (#30) does 49/50 single steps in ROS and picks with objects already on the platform.
+   Weak spots: stacking in occupied scenes (8/13 in the eval sim, vs 26/27 onto the platform), dropping
+   beside the target; the verifier rejects stacks > ~2 cm off centre that do stand (2/50). The scripted
+   retry (#28) covers failed steps. Next: longer training, more occupied stacking demos. Not covered:
+   objects ACT never trained on (spawned colours/shapes). `table` steps stay scripted.
    SmolVLA skill (#12) does not grasp (2%). Tried without gain: unfrozen vision encoder, chunk-relative
    actions (per-frame deltas are invalid). Remaining candidates: DAgger-style relabelling with the
    scripted expert / perturbed starts (closed-loop error compounding is the suspected cause), more data

@@ -124,7 +124,11 @@ def convert_to_lerobot(
             state = data['state']
             action = data['action']
         if with_task_code:
-            code = task_code(random_layout(int(meta['seed'])), meta['object'], meta['target'])
+            if 'place_xy' in meta:  # occupied scenes: recorded, not derivable from the seed
+                code = np.asarray(meta['object_xy'] + meta['place_xy'], dtype=np.float32)
+            else:
+                code = task_code(
+                    random_layout(int(meta['seed'])), meta['object'], meta['target'])
             state = np.concatenate([state, np.tile(code, (state.shape[0], 1))], axis=1)
 
         n_frames = int(front.shape[0])
