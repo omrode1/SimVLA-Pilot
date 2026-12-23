@@ -24,7 +24,9 @@ succeed are saved. Failures are counted by reason in `summary.json`.
 
 ## Seeds & Tasks
 
-- Keep seeds `0-19` reserved for evaluation; generate demos starting at `1000`.
+- Keep seeds `0-39` reserved for evaluation; generate demos starting at `1000`.
+- `--scene occupied` starts with objects already on the platform or stacked (`occupied_scenes.py`) and
+  drops episodes that move another object by more than 1 cm.
 - Objects: `red_cube`, `green_cube`, `yellow_cylinder` (`cup` skipped because
   the harness runs without YOLO).
 - Targets: `blue_platform` (~60%) or another pickable cube (~40%, stacking;

@@ -13,6 +13,7 @@ if DATAGEN_DIR not in sys.path:
     sys.path.insert(0, DATAGEN_DIR)
 
 import generate_demos as gd  # noqa: E402, I100
+import occupied_scenes as oc  # noqa: E402, I100
 import task_code as tc  # noqa: E402, I100
 import to_lerobot as tl  # noqa: E402, I100
 
@@ -134,6 +135,36 @@ def test_task_code_xy_and_features():
     assert tl.build_features(with_task_code=True)['action']['shape'] == (8,)
 
 
+def test_occupied_scenes_are_valid():
+    """The pick object stays on the floor; supports, spacing and clear targets hold (#30)."""
+    kinds = set()
+    for seed in range(400):
+        layout, obj, tgt, kind = oc.occupied_scene(seed)
+        kinds.add(kind)
+        pos = {o['label']: np.asarray(o['position']) for o in layout}
+        assert obj in oc.PICKABLE and tgt in (oc.PLATFORM, *oc.CUBES) and tgt != obj
+        assert pos[obj][2] == pytest.approx(0.025)
+        raised = [x for x in oc.PICKABLE if pos[x][2] > 0.03]
+        assert len(raised) == {'one': 1, 'two': 2, 'tower': 2, 'floor_stack': 1}[kind]
+        for a in oc.PICKABLE:
+            for b in oc.PICKABLE:
+                if a != b and pos[a][2] - pos[b][2] > 0.045:
+                    if np.hypot(*(pos[a] - pos[b])[:2]) < 0.02:
+                        assert tgt != b  # never place onto a covered cube
+                elif a != b and abs(pos[a][2] - pos[b][2]) < 0.001:
+                    assert np.hypot(*(pos[a] - pos[b])[:2]) >= 0.09 - 1e-9
+    assert kinds == set(oc.SCENE_KINDS)
+    again = oc.occupied_scene(7)
+    assert again == oc.occupied_scene(7)
+
+
+def test_max_neighbour_drift_ignores_the_moved_object():
+    """Only objects other than the one being placed count as disturbed."""
+    before = {'red_cube': np.zeros(3), 'cup': np.zeros(3)}
+    after = {'red_cube': np.array([0.5, 0.0, 0.0]), 'cup': np.array([0.0, 0.02, 0.0])}
+    assert gd.max_neighbour_drift(before, after, 'red_cube') == pytest.approx(0.02)
+
+
 @pytest.mark.skipif(not HAS_LEROBOT, reason='lerobot not installed in this environment')
 @pytest.mark.parametrize('with_task_code', [False, True])
 def test_convert_and_reload_lerobot_dataset(tmp_path, with_task_code):
@@ -150,6 +181,7 @@ def test_convert_and_reload_lerobot_dataset(tmp_path, with_task_code):
     ]
     pairs = [('red_cube', 'blue_platform'), ('green_cube', 'red_cube')]
     n_frames = 4
+    recorded = {'object_xy': [0.41, -0.12], 'place_xy': [0.55, 0.36]}  # occupied scene
     for idx, task in enumerate(tasks):
         stem = w0 / f'ep_{idx:05d}'
         front = rng.integers(0, 255, size=(n_frames, 224, 224, 3), dtype=np.uint8)
@@ -165,7 +197,8 @@ def test_convert_and_reload_lerobot_dataset(tmp_path, with_task_code):
         )
         (w0 / f'ep_{idx:05d}.json').write_text(
             json.dumps({'task': task, 'seed': 1000 + idx,
-                        'object': pairs[idx][0], 'target': pairs[idx][1]}),
+                        'object': pairs[idx][0], 'target': pairs[idx][1],
+                        **(recorded if idx == 1 else {})}),
             encoding='utf-8',
         )
 
@@ -193,6 +226,7 @@ def test_convert_and_reload_lerobot_dataset(tmp_path, with_task_code):
         from vla_simulation.scene import random_layout
 
         last = ds[len(ds) - 1]['observation.state'][8:].numpy()
-        expected = [tc.task_code(random_layout(1000 + i), *pairs[i]) for i in range(2)]
+        expected = [tc.task_code(random_layout(1000), *pairs[0]),
+                    recorded['object_xy'] + recorded['place_xy']]
         assert np.allclose(sample['observation.state'][8:].numpy(), expected[0])
         assert np.allclose(last, expected[1])

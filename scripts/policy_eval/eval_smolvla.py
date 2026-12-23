@@ -25,7 +25,7 @@ from typing import Any
 import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-for _pkg in ('vla_simulation', 'vla_perception', 'vla_skills'):
+for _pkg in ('vla_simulation', 'vla_perception', 'vla_skills', 'vla_brain'):
     _pkg_dir = str(REPO_ROOT / 'vla_ws' / 'src' / _pkg)
     if _pkg_dir not in sys.path:
         sys.path.insert(0, _pkg_dir)
@@ -33,7 +33,9 @@ _DATAGEN_DIR = str(REPO_ROOT / 'scripts' / 'datagen')
 if _DATAGEN_DIR not in sys.path:
     sys.path.insert(0, _DATAGEN_DIR)
 
+from occupied_scenes import occupied_scene  # noqa: E402, I100
 from task_code import TASK_CODE_DIM, task_code  # noqa: E402, I100
+from vla_brain.place_spot import choose_place_xy  # noqa: E402, I100
 from vla_simulation.policy_cameras import (  # noqa: E402, I100
     EE_LINK,
     render_policy_cameras,
@@ -406,6 +408,12 @@ class PolicyEvalSim:
         )
         return np.asarray(link_state[4], dtype=np.float64)
 
+    def other_positions(self, obj_label: str) -> np.ndarray:
+        """Return the (N, 3) positions of every scene object except obj_label."""
+        return np.asarray([
+            self._p.getBasePositionAndOrientation(body, physicsClientId=self.client_id)[0]
+            for label, body in self.body_ids.items() if label != obj_label])
+
     def evaluate(self, obj_label: str, tgt_label: str) -> dict[str, Any]:
         """Run ground-truth placement check for (obj_label, tgt_label)."""
         return evaluate_placement(
@@ -554,6 +562,38 @@ def load_policy(
     return policy, preprocessor, postprocessor
 
 
+def occupied_task(seed: int) -> dict[str, str]:
+    """Return the one task of occupied scene seed (#30); task_type is 'platform' or 'stack'."""
+    _, obj, tgt, kind = occupied_scene(seed)
+    on_platform = tgt == PLATFORM_TARGET
+    verb = 'put' if on_platform else 'stack'
+    return {
+        'object': obj,
+        'target': tgt,
+        'task_type': 'platform' if on_platform else 'stack',
+        'scene': kind,
+        'instruction': f'{verb} the {OBJECT_NAMES[obj]} on the {OBJECT_NAMES[tgt]}',
+    }
+
+
+def planned_place_xy(layout: list[dict], obj_label: str, tgt_label: str) -> list[float]:
+    """Return where the ROS planner would release: a free spot when the platform is occupied."""
+    from vla_simulation.scene import object_half_extents_xy, object_top_z
+
+    def extent(o):
+        return [2.0 * h for h in object_half_extents_xy(o)]
+
+    by_label = {o['label']: o for o in layout}
+    detections = {
+        label: {'position': [*o['position'][:2], object_top_z(o)],
+                'top_z': object_top_z(o), 'extent': extent(o)}
+        for label, o in by_label.items()}
+    target = by_label[tgt_label]
+    return choose_place_xy(
+        [*target['position'][:2], object_top_z(target)], extent(target),
+        extent(by_label[obj_label]), detections, exclude=(obj_label, tgt_label))
+
+
 def policy_uses_task_code(policy) -> bool:
     """
     Return True if the policy's state input is the 8-D state plus the task code.
@@ -587,22 +627,26 @@ def run_episode(
     import torch
     from vla_simulation.scene import DEFAULT_LAYOUT, random_layout
 
-    layout = (
-        [dict(obj) for obj in DEFAULT_LAYOUT]
-        if layout_mode == 'default'
-        else random_layout(seed)
-    )
+    if layout_mode == 'default':
+        layout = [dict(obj) for obj in DEFAULT_LAYOUT]
+    elif layout_mode == 'occupied':
+        layout = occupied_scene(seed)[0]
+    else:
+        layout = random_layout(seed)
+    place_xy = planned_place_xy(layout, task['object'], task['target'])
     sim = PolicyEvalSim(layout)
     corrector = None
     if place_correction:
         from vla_simulation.scene import object_top_z
         from vla_skills.placement import PlacementCorrector
         target = next(o for o in layout if o['label'] == task['target'])
-        corrector = PlacementCorrector(target['position'][:2], object_top_z(target))
+        corrector = PlacementCorrector(place_xy, object_top_z(target))
     done_steps = 0
     task_vec = (
         task_code(layout, task['object'], task['target'])
         if policy_uses_task_code(policy) else None)
+    if task_vec is not None:
+        task_vec[2:] = place_xy
     policy.reset()
     preprocessor.reset()
     postprocessor.reset()
@@ -625,6 +669,7 @@ def run_episode(
         sim.settle(SETTLE_SIM_SECONDS)
         start_step_count = sim.step_count
         gt: dict[str, Any] = sim.evaluate(task['object'], task['target'])
+        others_before = sim.other_positions(task['object'])
         chunk_start_state = None
         for step_idx in range(max_policy_steps):
             front_rgb, wrist_rgb = sim.render_cameras()
@@ -684,6 +729,8 @@ def run_episode(
 
         sim_time = (sim.step_count - start_step_count) / PHYSICS_HZ
         gt = sim.evaluate(task['object'], task['target'])
+        neighbour_drift = float(np.linalg.norm(
+            sim.other_positions(task['object']) - others_before, axis=1).max())
     finally:
         sim.close()
 
@@ -698,6 +745,8 @@ def run_episode(
         'object': task['object'],
         'target': task['target'],
         'task_type': task['task_type'],
+        'scene': task.get('scene', 'floor'),
+        'neighbour_drift_m': neighbour_drift,
         'instruction': task['instruction'],
         'gt_success': bool(gt['gt_success']),
         'gt_details': gt,
@@ -797,9 +846,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         '--layout',
-        choices=('random', 'default'),
+        choices=('random', 'default', 'occupied'),
         default='random',
-        help='Scene layout mode (default: random).',
+        help='Scene layout mode (default: random). occupied: objects already on the platform or '
+             'stacked (#30), one task per seed, --tasks ignored.',
     )
     parser.add_argument(
         '--device',
@@ -861,10 +911,11 @@ def main(argv: list[str] | None = None) -> int:
 
     video_dir = Path(args.video_dir) if args.video_dir else None
     episodes: list[dict[str, Any]] = []
-    total = len(seeds) * len(tasks)
+    occupied = args.layout == 'occupied'
+    total = len(seeds) * (1 if occupied else len(tasks))
     idx = 0
     for seed in seeds:
-        for task in tasks:
+        for task in [occupied_task(seed)] if occupied else tasks:
             idx += 1
             video_path = None
             if video_dir is not None:
@@ -887,7 +938,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"[{idx}/{total}] seed={seed} {task['object']}->{task['target']} "
                 f"gt={ep['gt_success']} xy={ep['gt_details']['xy_error']:.4f}m "
                 f"dz={ep['gt_details']['dz']:.4f}m sim={ep['sim_time']:.1f}s "
-                f"wall={ep['wall_time']:.1f}s early={ep['early_stop']}",
+                f"wall={ep['wall_time']:.1f}s early={ep['early_stop']} scene={ep['scene']} "
+                f"lifted={ep['object_lifted']} drift={ep['neighbour_drift_m']:.3f}m",
                 flush=True,
             )
 
